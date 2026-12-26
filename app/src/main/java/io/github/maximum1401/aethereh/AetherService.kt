@@ -5,7 +5,10 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.net.*
+import android.telephony.SubscriptionManager
+import android.telephony.TelephonyManager
 import android.os.Build
+import android.os.PowerManager
 import android.os.ParcelFileDescriptor
 import android.system.Os
 import android.system.OsConstants
@@ -31,20 +34,34 @@ class AetherService : VpnService() {
         val logs = ArrayDeque<String>()
         fun log(s: String) = synchronized(logs) {
             logs.addLast(SimpleDateFormat("HH:mm:ss ", Locale.US).format(Date()) + s)
-            while (logs.size > 300) logs.removeFirst()
+            while (logs.size > 600) logs.removeFirst()
         }
+        // HTTP/2 روی خط مخابرات معمولاً وصل نمی‌شود، پس آخر امتحان می‌شود
         val MODES = listOf(
-            "MASQUE HTTP/3" to "--masque", "MASQUE HTTP/2" to "--masque --http2 --fragment",
-            "WireGuard" to "--wg", "Gool" to "--gool")
+            "MASQUE HTTP/3" to "--masque", "WireGuard" to "--wg", "Gool" to "--gool",
+            "Gool GB" to "--gool --nat64 GB", "Gool FI" to "--gool --nat64 FI",
+            "MASQUE HTTP/2" to "--masque --http2 --fragment")
         val AI_MODES = listOf(
-            "Psiphon آلمان" to "--masque --http2 --fragment --psiphon --psiphon-region DE",
-            "آلمان تک‌لایه" to "--masque --handshake-via DE", "هلند تک‌لایه" to "--masque --handshake-via NL",
-            "Gool" to "--gool")
+            "آلمان تک‌لایه" to "--masque --handshake-via DE", "Gool" to "--gool",
+            "هلند تک‌لایه" to "--masque --handshake-via NL",
+            "Gool GB" to "--gool --nat64 GB", "Gool FI" to "--gool --nat64 FI",
+            "Psiphon آلمان" to "--masque --psiphon --psiphon-region DE")
+
+        // زاپاس‌ها از WARP رد نمی‌شوند؛ وقتی بقیه وصل نشدند به کار می‌آیند
+        val FALLBACKS = listOf(
+            "Psiphon مستقل" to "--psiphon-only",
+            "Psiphon CDN" to "--psiphon-only --psiphon-mode cdn",
+            "تور" to "--tor-only")
+
+        /** همه‌ی روش‌های یک حالت؛ تور برای هوش مصنوعی به درد نمی‌خورد (سرویس‌ها می‌بندندش). */
+        fun allModes(ai: Boolean) = if (ai) AI_MODES + FALLBACKS.dropLast(1) else MODES + FALLBACKS
     }
 
     private var core: Process? = null
     private var tun: ParcelFileDescriptor? = null
     private var netCallback: ConnectivityManager.NetworkCallback? = null
+    private var wake: PowerManager.WakeLock? = null
+    @Volatile private var net = ""      // اینترنتی که حافظه‌ی روش‌ها برای آن است
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         when (intent?.action) {
@@ -56,12 +73,23 @@ class AetherService : VpnService() {
         val prefs = getSharedPreferences("s", MODE_PRIVATE)
         running = true
         foreground("در حال اتصال")
-        val list = if (prefs.getBoolean("ai", false)) AI_MODES else MODES
-        val fixed = list.filter { it.first == prefs.getString("fixed", "") }
+        // با صفحه‌ی خاموش هم هسته کار کند
+        if (wake == null) wake = getSystemService(PowerManager::class.java)
+            .newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "AetherEH:vpn").apply { setReferenceCounted(false); acquire() }
+        val ai = prefs.getBoolean("ai", false)
+        val test = intent?.action == "test"
+        val list = if (ai) AI_MODES else MODES
+        val fixed = allModes(ai).filter { it.first == prefs.getString("fixed", "") }
         val id = ++session
         val previous = worker
         watchNetwork()
-        worker = thread { runCatching { previous?.join() }; loop(id, fixed.ifEmpty { list }) }
+        worker = thread {
+            runCatching { previous?.join() }
+            if (test) {
+                try { testModes(id, list, ai) } catch (e: InterruptedException) { return@thread }
+                loop(id, emptyList(), ai)
+            } else loop(id, fixed, ai)
+        }
         return START_STICKY
     }
 
@@ -105,45 +133,256 @@ class AetherService : VpnService() {
         netCallback = null
     }
 
-    private fun loop(id: Int, modes: List<Pair<String, String>>) {
+    /** نشانه‌ی اینترنت فعلی (اپراتور یا وای‌فای)، یا null وقتی شبکه‌ای نیست. */
+    private fun netKey(): String? = runCatching {
+        val cm = getSystemService(ConnectivityManager::class.java)
+        val n = cm.activeNetwork ?: return null
+        val caps = cm.getNetworkCapabilities(n) ?: return null
+        when {
+            caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) -> {
+                val sim = SubscriptionManager.getDefaultDataSubscriptionId()
+                "sim-" + getSystemService(TelephonyManager::class.java).createForSubscriptionId(sim).networkOperator
+            }
+            caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) -> {
+                // بدون مجوز موقعیت مکانی: از روی مودم و DNS شناخته می‌شود
+                val link = cm.getLinkProperties(n) ?: return null
+                val gateway = link.routes.filter { it.isDefaultRoute }.mapNotNull { it.gateway?.hostAddress }
+                    .filter { '.' in it }
+                val dns = link.dnsServers.mapNotNull { it.hostAddress }.filter { '.' in it }
+                "wifi-" + (gateway.sorted() + dns.sorted() + listOfNotNull(link.domains)).hashCode()
+            }
+            else -> "other"
+        }
+    }.getOrNull()
+
+    private fun saved(key: String): String {
         val prefs = getSharedPreferences("s", MODE_PRIVATE)
-        var i = modes.indexOfFirst { it.first == prefs.getString("last", "") }.coerceAtLeast(0)
+        return prefs.getString("$key@$net", null) ?: prefs.getString(key, "")!!
+    }
+
+    /** ترتیب روش‌ها طبق آخرین تست */
+    private fun ranked(list: List<Pair<String, String>>, ai: Boolean): List<Pair<String, String>> {
+        val order = saved(if (ai) "rankAi" else "rank").split("|")
+        return list.sortedBy { m -> order.indexOf(m.first).let { if (it < 0) order.size else it } }
+    }
+
+    /** رتبه‌ی تست، بعد روش‌های ناپایدار عقب می‌روند؛ زاپاس‌ها همیشه آخرند. */
+    private fun ordered(ai: Boolean): List<Pair<String, String>> {
+        val main = ranked(if (ai) AI_MODES else MODES, ai).sortedBy { penalty(it.first) }
+        return main + allModes(ai).filter { it in FALLBACKS }
+    }
+
+    /** هر ۶ ساعت یک پله از جریمه‌ی قدیمی بخشیده می‌شود. */
+    private fun penalty(name: String): Int {
+        val prefs = getSharedPreferences("s", MODE_PRIVATE)
+        val value = prefs.getInt("pen_$name@$net", 0)
+        val age = System.currentTimeMillis() - prefs.getLong("penAt_$name@$net", 0)
+        return (value - (age / (6 * 3600_000L)).coerceIn(0, 3).toInt()).coerceAtLeast(0)
+    }
+
+    private fun setPenalty(name: String, value: Int) =
+        getSharedPreferences("s", MODE_PRIVATE).edit().putInt("pen_$name@$net", value.coerceIn(0, 3))
+            .putLong("penAt_$name@$net", System.currentTimeMillis()).apply()
+
+    /** برنامه از VPN بیرون است، پس این درخواست‌ها مستقیم از خط می‌روند. */
+    private fun lineUp(): Boolean = netKey() != null && listOf("https://www.irna.ir/", "https://www.shaparak.ir/",
+        "https://www.digikala.com/", "https://www.aparat.com/").any { url ->
+        runCatching {
+            val c = URL(url).openConnection(Proxy.NO_PROXY) as HttpsURLConnection
+            c.connectTimeout = 5000; c.readTimeout = 5000
+            try { c.responseCode > 0 } finally { c.disconnect() }
+        }.getOrElse { it is javax.net.ssl.SSLPeerUnverifiedException }
+    }
+
+    private fun waitForLine(id: Int) {
+        log("اینترنت خود خط قطع است؛ منتظر برگشتن آن")
+        show(id, "اینترنت خط قطع است")
+        val deadline = System.currentTimeMillis() + 60_000
+        while (id == session && !kick && System.currentTimeMillis() < deadline) {
+            Thread.sleep(5000)
+            if (lineUp()) break
+        }
+    }
+
+    /** هر روش را با اسکن تازه‌ی سرور وصل می‌کند و تأخیر و سرعت را می‌سنجد. */
+    private fun testModes(id: Int, modes: List<Pair<String, String>>, ai: Boolean) {
+        net = netKey() ?: net
+        val results = mutableListOf<Triple<String, Long, Long>>()   // نام، سرعت، تأخیر
+        val refused = mutableSetOf<String>()
+        for ((n, mode) in modes.withIndex()) {
+            if (id != session) return
+            val (name, args) = mode
+            show(id, "تست ${n + 1} از ${modes.size}: $name")
+            log("--- تست $name ---")
+            try {
+                port = portFor(args)
+                startCore(id, args, quick = false)
+                val deadline = System.currentTimeMillis() + maxOf(90_000L, timeoutFor(args))
+                var ms = -1L
+                while (id == session && ms < 0 && core?.isAlive == true && System.currentTimeMillis() < deadline) {
+                    Thread.sleep(2000)
+                    val from = System.currentTimeMillis()
+                    if (probe()) ms = System.currentTimeMillis() - from
+                }
+                if (ms >= 0 && id == session) {
+                    val kb = speed()
+                    results += Triple(name, kb, ms)
+                    if (ai && !aiOpen()) { refused += name; log("$name: سرویس‌های هوش مصنوعی این خروجی را نپذیرفتند") }
+                    log("نتیجه $name: $kb KB/s، $ms ms")
+                } else log("$name وصل نشد")
+            } catch (e: InterruptedException) {
+                throw e
+            } catch (e: Exception) {
+                log("خطا: $e")
+            } finally {
+                stopCore(id)
+            }
+        }
+        if (id != session) return
+        if (results.isEmpty()) { log("هیچ روشی در تست وصل نشد"); return }
+        // نتیجه‌ی تست تازه، جریمه‌های قدیمی را کنار می‌زند
+        val passed = results.map { it.first }.toSet()
+        modes.forEach { setPenalty(it.first, if (it.first in passed) 0 else 1) }
+        // سرعت و تأخیر با هم: خروجی کند در پاسخ، برای وب‌گردی و هوش مصنوعی خوب نیست
+        val best = results.sortedByDescending { (it.second + 1) / (1 + it.third / 2000.0) }.sortedBy { it.first in refused }
+        log("ترتیب: " + best.joinToString("، ") { "${it.first} (${it.second} KB/s)" })
+        getSharedPreferences("s", MODE_PRIVATE).edit().putString((if (ai) "rankAi" else "rank") + "@$net", best.joinToString("|") { it.first })
+            .putString("last@$net", best[0].first).putString("fixed", "").apply()
+    }
+
+    /** سرعت دانلود از داخل تونل، حداکثر ۲ مگابایت یا ۸ ثانیه (KB/s) */
+    private fun speed(): Long {
+        var got = 0L
+        var from = 0L
+        runCatching {
+            val c = URL("https://speed.cloudflare.com/__down?bytes=2000000")
+                .openConnection(Proxy(Proxy.Type.SOCKS, InetSocketAddress("127.0.0.1", port))) as HttpsURLConnection
+            c.connectTimeout = 10000; c.readTimeout = 10000
+            try {
+                c.inputStream.use { input ->
+                    val buffer = ByteArray(32768)
+                    from = System.currentTimeMillis()
+                    while (System.currentTimeMillis() - from < 8000) {
+                        val n = input.read(buffer)
+                        if (n < 0) break
+                        got += n
+                    }
+                }
+            } finally { c.disconnect() }
+        }
+        return if (from == 0L) 0 else got * 1000 / 1024 / maxOf(System.currentTimeMillis() - from, 50L)
+    }
+
+    private fun loop(id: Int, fixed: List<Pair<String, String>>, ai: Boolean) {
+        val prefs = getSharedPreferences("s", MODE_PRIVATE)
+        var modes = fixed
+        var i = 0
+        var known = ""      // روشی که قبلاً روی همین اینترنت وصل شده
+        var hurry = false   // آن روش اول فقط فرصت کوتاه دارد
+        var chosen: String? = null
         var retries = 0
+        var short = 0       // قطعی‌های زودهنگام پشت سر هم
+        var failed = 0      // روش‌های وصل‌نشده پشت سر هم
         var lastUpdateCheck = 0L
         if (Os.sysconf(OsConstants._SC_PAGESIZE) > 4096) log("هشدار: صفحه‌ی ۱۶ کیلوبایتی؛ Psiphon شاید اجرا نشود")
         while (id == session) {
+            val now = netKey() ?: chosen ?: ""
+            if (now != chosen) {   // اولین بار، یا اینترنت عوض شده
+                if (chosen != null) log("اینترنت عوض شد؛ حافظه‌ی همین شبکه به کار می‌رود")
+                chosen = now; net = now
+                modes = fixed.ifEmpty { ordered(ai) }
+                known = saved("last")
+                i = modes.indexOfFirst { it.first == known && penalty(it.first) == 0 }.coerceAtLeast(0)
+                retries = 0; short = 0; failed = 0
+                hurry = true
+            }
             val (name, args) = modes[i % modes.size]
             try {
                 kick = false
-                port = if ("--psiphon " in args) 1821 else 1819
+                port = portFor(args)
+                val heavy = short >= 2 || failed >= modes.size
                 show(id, "در حال اتصال: $name")
-                log("روش: $name")
-                startCore(id, args)
-                val deadline = System.currentTimeMillis() + 120_000
+                log("روش: $name" + if (heavy) " (مبهم‌سازی سنگین‌تر)" else "")
+                startCore(id, args, heavy = heavy)
+                val quickTry = hurry && fixed.isEmpty() && name == known && timeoutFor(args) == 90_000L
+                hurry = false
+                val deadline = System.currentTimeMillis() + if (quickTry) 45_000L else timeoutFor(args)
                 var ok = false
                 while (id == session && !ok && !kick && core?.isAlive == true && System.currentTimeMillis() < deadline) {
                     Thread.sleep(2000); ok = probe()
                 }
-                if (ok && id == session) {
-                    prefs.edit().putString("last", name).apply()
+                var lineLost = false
+                val aiRefused = ok && id == session && ai && !aiOpen()
+                // تا وقتی روش امتحان‌نشده مانده، خروجی ردشده را نگه ندار
+                val skip = aiRefused && fixed.isEmpty() && failed < modes.size
+                if (ok && !skip && id == session) {
+                    prefs.edit().putString("last@$net", name).apply()
                     startTun(id)
+                    if (id != session) break
                     connected = true
                     retries = 2
-                    show(id, "متصل: $name")
+                    if (!aiRefused) failed = 0
+                    val since = System.currentTimeMillis()
+                    show(id, "متصل: $name" + if (aiRefused) " (هوش مصنوعی شاید باز نشود)" else "")
                     var fails = 0
                     var ticks = 0
-                    while (id == session && !kick && fails < 3 && core?.isAlive == true) {
+                    var last = TProxyService.TProxyGetStats()
+                    var since6 = System.currentTimeMillis()
+                    var stalled = false
+                    var lastBulk = 0L
+                    while (id == session && !kick && fails < (if (stalled) 2 else 3) && core?.isAlive == true) {
                         Thread.sleep(2000)
-                        if (++ticks >= (if (fails == 0) 7 else 2)) { ticks = 0; fails = if (probe()) 0 else fails + 1 }
+                        // تست از تونل رد نمی‌شود؛ پس زنده بودن خود تونل جدا بررسی می‌شود
+                        if (!TProxyService.TProxyIsRunning()) { log("تونل متوقف شد"); break }
+                        ticks++
+                        // آمار تونل: اگر داده می‌رود ولی چیزی برنمی‌گردد، زود بررسی کن
+                        val span = System.currentTimeMillis() - since6
+                        if (span >= 6000) {
+                            val now2 = TProxyService.TProxyGetStats()
+                            val up = now2[1] - last[1]
+                            val down = now2[3] - last[3]
+                            last = now2; since6 = System.currentTimeMillis()
+                            stalled = up > 2000 && down < 4000
+                            show(id, "متصل: $name\n↓ ${down.coerceAtLeast(0) * 1000 / 1024 / span}   ↑ ${up.coerceAtLeast(0) * 1000 / 1024 / span} KB/s")
+                        }
+                        if (ticks >= (if (fails > 0 || stalled) 3 else 8)) {
+                            ticks = 0
+                            var ok2 = probe(6000)
+                            // بسته‌های کوچک رد می‌شوند ولی داده‌ی حجیم نه
+                            if (ok2 && stalled && System.currentTimeMillis() - lastBulk > 60_000) {
+                                lastBulk = System.currentTimeMillis(); ok2 = bulk()
+                                if (!ok2) log("داده‌ی حجیم رد نمی‌شود")
+                            }
+                            fails = if (ok2) 0 else fails + 1
+                        }
                         if (prefs.getBoolean("autoUpdate", true) && System.currentTimeMillis() - lastUpdateCheck > 6 * 3600_000L) {
                             lastUpdateCheck = System.currentTimeMillis()
                             thread { Updater.notifyIfNew(applicationContext) }
                         }
                     }
-                    log(if (kick) "اتصال دوباره" else "قطع شد (خطای تست: $fails، هسته: ${core?.isAlive})")
-                } else if (id == session) log("$name وصل نشد")
+                    val minutes = (System.currentTimeMillis() - since) / 60_000
+                    log(if (kick) "اتصال دوباره" else "قطع شد بعد از $minutes دقیقه (خطای تست: $fails، هسته: ${core?.isAlive})")
+                    if (!kick && id == session) {
+                        if (!lineUp()) lineLost = true
+                        else if (minutes < 5) { short++; setPenalty(name, penalty(name) + 1) }
+                        else short = 0
+                    }
+                    if (minutes >= 15) setPenalty(name, 0)
+                } else if (skip && id == session) {
+                    log("$name وصل شد ولی سرویس‌های هوش مصنوعی خروجی آن را نپذیرفتند")
+                    failed++; retries = 0
+                } else if (id == session && !kick) {
+                    if (lineUp()) {
+                        log("$name وصل نشد")
+                        // تلاش کوتاه جریمه ندارد؛ در دور بعد با مهلت کامل امتحان می‌شود
+                        if (!quickTry) { failed++; setPenalty(name, penalty(name) + 1) }
+                    }
+                    else lineLost = true
+                }
+                if (id != session) break   // نشست قدیمی به وضعیت نشست تازه دست نمی‌زند
                 connected = false
-                stopCore()
+                stopCore(id)
+                if (lineLost) { waitForLine(id); continue }   // همان روش، بدون جریمه
                 // روشی که وصل بوده دو بار دیگر امتحان می‌شود، بعد نوبت بعدی است
                 if (retries > 0) retries-- else if (!kick) i++
             } catch (e: InterruptedException) {
@@ -151,12 +390,18 @@ class AetherService : VpnService() {
             } catch (e: SecurityException) {
                 fail(id, e); break
             } catch (e: Exception) {
-                log("خطا: $e"); stopCore()
+                log("خطا: $e"); stopCore(id)
                 if (e.message == "اجازه‌ی VPN داده نشده") { fail(id, e); break }
                 i++
                 try { Thread.sleep(5000) } catch (x: InterruptedException) { break }
             }
         }
+    }
+
+    private fun timeoutFor(args: String) = when {
+        "--tor-only" in args -> 330_000L
+        "--psiphon" in args -> 150_000L
+        else -> 90_000L
     }
 
     private fun fail(id: Int, e: Exception) {
@@ -165,16 +410,27 @@ class AetherService : VpnService() {
     }
 
     @Synchronized
-    private fun startCore(id: Int, args: String) {
+    private fun startCore(id: Int, args: String, quick: Boolean = true, heavy: Boolean = false) {
         if (id != session) return
         val lib = applicationInfo.nativeLibraryDir
+        val prefs = getSharedPreferences("s", MODE_PRIVATE)
         val cmd = mutableListOf("$lib/libaether.so")
         cmd += args.split(" ")
-        cmd += listOf("-4", "--scan", "balanced", "--quick-reconnect", "--bind", "127.0.0.1:1819",
-            "--config", "${filesDir}/aether.toml")
-        if ("--psiphon " in args) cmd += listOf("--psiphon-bind", "127.0.0.1:1821")
-        else if (getSharedPreferences("s", MODE_PRIVATE).getBoolean("notIR", true)) cmd += listOf("--exit-loc", "!IR")
-        if ("--psiphon " in args || "--handshake-via" in args) cmd += listOf("--psiphon-bin", "$lib/libpsiphon.so")
+        cmd += listOf("--bind", "127.0.0.1:1819", "--config", "${filesDir}/aether.toml")
+        when {
+            "--tor-only" in args -> cmd += listOf("--native-lib-dir", lib, "--tor-dir", "${filesDir}/tor")
+            "--psiphon-only" in args -> {
+                cmd += listOf("--psiphon-bin", "$lib/libpsiphon.so")
+                if (prefs.getBoolean("ai", false)) cmd += listOf("--psiphon-region", "DE")
+            }
+            else -> {
+                cmd += listOf("-4", "--scan", "balanced", if (quick) "--quick-reconnect" else "--no-quick-reconnect")
+                if ("--psiphon " in args) cmd += listOf("--psiphon-bind", "127.0.0.1:1821")
+                else if (prefs.getBoolean("notIR", true)) cmd += listOf("--exit-loc", "!IR")
+                if ("--psiphon " in args || "--handshake-via" in args) cmd += listOf("--psiphon-bin", "$lib/libpsiphon.so")
+                if (heavy) cmd += listOf("--noize", if ("--wg" in args) "aggressive" else "gfw")
+            }
+        }
         val pb = ProcessBuilder(cmd).directory(filesDir).redirectErrorStream(true)
         pb.environment()["HOME"] = filesDir.path
         pb.environment()["TMPDIR"] = cacheDir.path
@@ -186,16 +442,55 @@ class AetherService : VpnService() {
 
     @Synchronized
     private fun stopCore() {
-        core?.let { it.destroy(); runCatching { it.waitFor(3, java.util.concurrent.TimeUnit.SECONDS); it.destroyForcibly() } }
+        core?.let {
+            it.destroy()
+            try { it.waitFor(3, java.util.concurrent.TimeUnit.SECONDS) }
+            catch (e: InterruptedException) { Thread.currentThread().interrupt() }
+            if (it.isAlive) it.destroyForcibly()
+        }
         core = null
     }
 
-    private fun probe(): Boolean = listOf("https://www.gstatic.com/generate_204", "https://cp.cloudflare.com/generate_204").any { url ->
+    /** ترد یک نشست قدیمی نباید هسته‌ی نشست تازه را ببندد. */
+    @Synchronized
+    private fun stopCore(id: Int) { if (id == session) stopCore() }
+
+    private fun portFor(args: String) = if ("--psiphon " in args) 1821 else 1819
+
+    /** ۶۴ کیلوبایت واقعی از داخل تونل */
+    private fun bulk(): Boolean = runCatching {
+        val c = URL("https://speed.cloudflare.com/__down?bytes=65536")
+            .openConnection(Proxy(Proxy.Type.SOCKS, InetSocketAddress("127.0.0.1", port))) as HttpsURLConnection
+        c.connectTimeout = 8000; c.readTimeout = 8000
+        try {
+            // اگر خود سرور تست رد کرد، تقصیر تونل نیست
+            if (c.responseCode != 200) true else c.inputStream.use { it.readBytes().size >= 65536 }
+        } finally { c.disconnect() }
+    }.getOrDefault(false)
+
+    private fun probe(limit: Int = 9000): Boolean = listOf("https://www.gstatic.com/generate_204", "https://cp.cloudflare.com/generate_204",
+        "https://www.youtube.com/generate_204").any { url ->
         runCatching {
             val c = URL(url).openConnection(Proxy(Proxy.Type.SOCKS, InetSocketAddress("127.0.0.1", port))) as HttpsURLConnection
-            c.connectTimeout = 6000; c.readTimeout = 6000
+            c.connectTimeout = limit; c.readTimeout = limit   // خط کند را قطع حساب نکن
             try { c.responseCode == 204 } finally { c.disconnect() }
         }.getOrDefault(false)
+    }
+
+    /** false فقط وقتی سرویس صریحاً این کشور را رد کند (403/451)؛ خطای شبکه رد حساب نمی‌شود.
+     *  401 یعنی سرور جواب داده و فقط کلید ندارد. */
+    private fun aiOpen(): Boolean {
+        val codes = mutableListOf<Int>()
+        for (url in listOf("https://api.anthropic.com/v1/models", "https://api.openai.com/v1/models")) {
+            val code = runCatching {
+                val c = URL(url).openConnection(Proxy(Proxy.Type.SOCKS, InetSocketAddress("127.0.0.1", port))) as HttpsURLConnection
+                c.connectTimeout = 9000; c.readTimeout = 9000
+                try { c.responseCode } finally { c.disconnect() }
+            }.getOrDefault(-1)
+            if (code == 401) return true
+            codes += code
+        }
+        return codes.none { it == 403 || it == 451 }
     }
 
     @Synchronized
@@ -220,7 +515,7 @@ tunnel:
 socks5:
   port: $port
   address: 127.0.0.1
-  udp: 'udp'
+  udp: '${if (getSharedPreferences("s", MODE_PRIVATE).getBoolean("blockUdp", true)) "tcp" else "udp"}'
 mapdns:
   address: 198.18.0.2
   port: 53
@@ -229,6 +524,8 @@ mapdns:
   cache-size: 10000
 """)
         check(TProxyService.TProxyStartService(conf.path, tun!!.fd)) { "تونل اجرا نشد" }
+        Thread.sleep(500)   // خطای تنظیمات، تونل را بلافاصله می‌بندد
+        check(TProxyService.TProxyIsRunning()) { "تونل بلافاصله بسته شد" }
     }
 
     @Synchronized
@@ -241,6 +538,7 @@ mapdns:
         running = false; connected = false; status = "قطع"
         worker?.interrupt()
         unwatchNetwork(); stopCore(); stopTun()
+        wake?.release(); wake = null
         stopForeground(STOP_FOREGROUND_REMOVE); stopSelf()
     }
 

@@ -3,6 +3,7 @@ package io.github.maximum1401.aethereh
 import android.app.Activity
 import android.app.AlertDialog
 import android.content.*
+import android.content.res.ColorStateList
 import android.graphics.Color
 import android.graphics.drawable.GradientDrawable
 import android.net.VpnService
@@ -18,6 +19,7 @@ class MainActivity : Activity() {
     private var power: Button? = null
     private var log: TextView? = null
     private var inSettings = false
+    private var testFirst = false
 
     private val refresh = object : Runnable {
         override fun run() {
@@ -37,6 +39,9 @@ class MainActivity : Activity() {
     }
     private fun toggle(s: String, key: String, default: Boolean, changed: (Boolean) -> Unit = {}) = Switch(this).apply {
         text = s; textSize = 15f; setTextColor(Color.parseColor("#E2E8F0")); isChecked = prefs.getBoolean(key, default)
+        val on = arrayOf(intArrayOf(android.R.attr.state_checked), intArrayOf())
+        thumbTintList = ColorStateList(on, intArrayOf(Color.parseColor("#22C55E"), Color.parseColor("#94A3B8")))
+        trackTintList = ColorStateList(on, intArrayOf(Color.parseColor("#8022C55E"), Color.parseColor("#80475569")))
         setOnCheckedChangeListener { _, v -> prefs.edit().putBoolean(key, v).apply(); changed(v) }
     }
 
@@ -61,7 +66,8 @@ class MainActivity : Activity() {
         }
         log = text("", 10f, "#94A3B8").apply { textDirection = View.TEXT_DIRECTION_LTR }
         page(text("Aether EH", 26f), power!!, status!!,
-            toggle("حالت هوش مصنوعی (آلمان و هلند)", "ai", false) { restartNote() },
+            toggle("خارج (خروجی کشور دیگر)", "ai", false) { restartNote() },
+            button("تست روش‌ها و اتصال به بهترین") { testAndConnect() },
             button("اتصال دوباره") {
                 if (AetherService.running) startService(Intent(this, AetherService::class.java).setAction("reconnect"))
             },
@@ -75,7 +81,11 @@ class MainActivity : Activity() {
         page(text("تنظیمات", 24f),
             button("روش اتصال: " + (prefs.getString("fixed", "")!!.ifEmpty { "خودکار" })) { pickMode() },
             button("برنامه‌های خارج از VPN") { pickApps() },
+            button("خاموش کردن بهینه‌سازی باتری (برای قطع نشدن)") {
+                runCatching { startActivity(Intent(android.provider.Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS)) }
+            },
             toggle("خروجی غیر از ایران", "notIR", true) { restartNote() },
+            toggle("بستن UDP برای پایداری (تماس صوتی و تصویری کار نمی‌کند)", "blockUdp", true) { restartNote() },
             toggle("اعلان خودکار نسخه‌ی تازه", "autoUpdate", true) { Updater.schedule(this, it) },
             toggle("بررسی آپدیت بدون تونل هم مجاز باشد", "directUpdate", true),
             button("بررسی آپدیت") { Updater.check(this) },
@@ -88,7 +98,7 @@ class MainActivity : Activity() {
     }
 
     private fun pickMode() {
-        val list = if (prefs.getBoolean("ai", false)) AetherService.AI_MODES else AetherService.MODES
+        val list = AetherService.allModes(prefs.getBoolean("ai", false))
         val names = listOf("خودکار") + list.map { it.first }
         AlertDialog.Builder(this).setItems(names.toTypedArray()) { _, n ->
             prefs.edit().putString("fixed", if (n == 0) "" else names[n]).apply(); restartNote(); settings()
@@ -110,7 +120,10 @@ class MainActivity : Activity() {
 
     private fun copyLog() {
         val all = synchronized(AetherService.logs) { AetherService.logs.joinToString("\n") }
-        val clean = all.replace(Regex("""\b(?!127\.)(\d{1,3}\.){3}\d{1,3}\b"""), "x.x.x.x")
+        // شناسه‌ی دستگاه و نشانی‌های IPv4/IPv6 در گزارش نماند
+        val clean = all.replace(Regex("""\b(device|ipv4|ipv6)=\S+"""), "$1=***")
+            .replace(Regex("""(?<![\w.:])(?=[0-9a-fA-F:]*::|(?:[0-9a-fA-F]{1,4}:){4})[0-9a-fA-F]{0,4}(?::[0-9a-fA-F]{0,4}){2,7}"""), "x:x::x")
+            .replace(Regex("""\b(?!127\.)(\d{1,3}\.){3}\d{1,3}\b"""), "x.x.x.x")
             .replace(Regex("""[A-Za-z0-9+/=_-]{32,}"""), "***")
         getSystemService(ClipboardManager::class.java).setPrimaryClip(ClipData.newPlainText("log", clean))
         Toast.makeText(this, "کپی شد", Toast.LENGTH_SHORT).show()
@@ -129,6 +142,18 @@ class MainActivity : Activity() {
 
     private fun connectOrStop() {
         if (AetherService.running) { startService(Intent(this, AetherService::class.java).setAction("stop")); return }
+        testFirst = false
+        askAndStart()
+    }
+
+    private fun testAndConnect() {
+        val why = if (AetherService.running) "اول قطع کنید" else null
+        if (why != null) { Toast.makeText(this, why, Toast.LENGTH_SHORT).show(); return }
+        testFirst = true
+        askAndStart()
+    }
+
+    private fun askAndStart() {
         val ask = VpnService.prepare(this)
         if (ask != null) startActivityForResult(ask, 1) else start()
     }
@@ -138,7 +163,9 @@ class MainActivity : Activity() {
         if (code == 1 && result == RESULT_OK) start()
     }
 
-    private fun start() { startForegroundService(Intent(this, AetherService::class.java)) }
+    private fun start() {
+        startForegroundService(Intent(this, AetherService::class.java).setAction(if (testFirst) "test" else null))
+    }
 
     @Deprecated("Deprecated in Java")
     override fun onBackPressed() { if (inSettings) home() else super.onBackPressed() }

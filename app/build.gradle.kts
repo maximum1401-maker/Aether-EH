@@ -7,10 +7,12 @@ android {
         applicationId = "io.github.maximum1401.aethereh"
         minSdk = 29
         targetSdk = 35
-        versionCode = 2      // هر انتشار تازه: یک عدد بیشتر، و تگ گیت‌هاب v2 ، v3 ...
-        versionName = "2"
+        versionCode = 4      // هر انتشار تازه: یک عدد بیشتر، و تگ گیت‌هاب v2 ، v3 ...
+        versionName = "4"
         ndk { abiFilters += "arm64-v8a" }
     }
+    // نسخه‌ی آزمایشی کنار نسخه‌ی اصلی نصب می‌شود
+    buildTypes { getByName("debug") { applicationIdSuffix = ".dev"; versionNameSuffix = "-test" } }
     buildFeatures { buildConfig = true }
     externalNativeBuild { ndkBuild { path = file("src/main/jni/Android.mk") } }
     packaging { jniLibs { useLegacyPackaging = true } }
