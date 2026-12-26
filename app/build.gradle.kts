@@ -7,8 +7,8 @@ android {
         applicationId = "io.github.maximum1401.aethereh"
         minSdk = 29
         targetSdk = 35
-        versionCode = 1      // هر انتشار تازه: یک عدد بیشتر، و تگ گیت‌هاب v2 ، v3 ...
-        versionName = "1"
+        versionCode = 2      // هر انتشار تازه: یک عدد بیشتر، و تگ گیت‌هاب v2 ، v3 ...
+        versionName = "2"
         ndk { abiFilters += "arm64-v8a" }
     }
     buildFeatures { buildConfig = true }
