@@ -57,6 +57,28 @@ class MainActivity : Activity() {
         setContentView(ScrollView(this).apply { fitsSystemWindows = true; setBackgroundColor(Color.parseColor("#0F172A")); addView(box) })
     }
 
+    private fun apply() {
+        if (AetherService.running) startService(Intent(this, AetherService::class.java).setAction("apply"))
+    }
+
+    /** کارت انتخاب هدف */
+    private fun goal(ai: Boolean, title: String, about: String): View {
+        val on = prefs.getBoolean("ai", false) == ai
+        return Button(this).apply {
+            text = (if (on) "✓ " else "") + title + "\n" + about
+            isAllCaps = false; textSize = 13f
+            setTextColor(Color.parseColor(if (on) "#FFFFFF" else "#94A3B8"))
+            background = shape(if (on) "#14532D" else "#1E293B", 18f).apply {
+                setStroke(dp(2), Color.parseColor(if (on) "#22C55E" else "#334155"))
+            }
+            setPadding(dp(8), dp(14), dp(8), dp(14))
+            setOnClickListener {
+                if (!on) { prefs.edit().putBoolean("ai", ai).apply(); apply(); home() }
+            }
+            layoutParams = LinearLayout.LayoutParams(0, -1, 1f).apply { marginStart = dp(4); marginEnd = dp(4) }
+        }
+    }
+
     private fun home() {
         inSettings = false
         status = text("", 18f).apply { gravity = Gravity.CENTER }
@@ -65,27 +87,40 @@ class MainActivity : Activity() {
             layoutParams = LinearLayout.LayoutParams(dp(180), dp(180))
         }
         log = text("", 10f, "#94A3B8").apply { textDirection = View.TEXT_DIRECTION_LTR }
-        page(text("Aether EH", 26f), power!!, status!!,
-            toggle("خارج (خروجی کشور دیگر)", "ai", false) { restartNote() },
-            button("تست روش‌ها و اتصال به بهترین") { testAndConnect() },
-            button("اتصال دوباره") {
-                if (AetherService.running) startService(Intent(this, AetherService::class.java).setAction("reconnect"))
+        val goals = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL; layoutDirection = View.LAYOUT_DIRECTION_RTL
+            addView(goal(false, "🎬 وب و یوتیوب", "سریع‌تر"))
+            addView(goal(true, "🌍 خارج", "هوش مصنوعی"))
+        }
+        val views = mutableListOf<View>(text("Aether EH", 26f), goals, power!!, status!!,
+            button("⏭ روش بعدی (اگر کند است)") {
+                if (AetherService.running) startService(Intent(this, AetherService::class.java).setAction("next"))
+                else Toast.makeText(this, "اول وصل شوید", Toast.LENGTH_SHORT).show()
             },
+            button("⚡ تست روش‌ها و اتصال به بهترین") { testAndConnect() },
             button("تنظیمات") { settings() },
-            button("کپی گزارش") { copyLog() }, log!!)
+            button("کپی گزارش") { copyLog() })
+        if (!getSystemService(PowerManager::class.java).isIgnoringBatteryOptimizations(packageName))
+            views += button("⚠️ برای قطع نشدن، محدودیت باتری را بردارید") { battery() }
+        views += log!!
+        page(*views.toTypedArray())
+    }
+
+    private fun battery() {
+        runCatching { startActivity(Intent(android.provider.Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS)) }
     }
 
     private fun settings() {
         inSettings = true
         status = null; power = null; log = null
+        val ai = prefs.getBoolean("ai", false)
+        val fixed = prefs.getString("fixed", "")!!
+        val shown = if (AetherService.allModes(ai).any { it.first == fixed }) fixed else "خودکار"
         page(text("تنظیمات", 24f),
-            button("روش اتصال: " + (prefs.getString("fixed", "")!!.ifEmpty { "خودکار" })) { pickMode() },
+            button("روش اتصال: $shown") { pickMode() },
+            text("کشور خروجی و UDP (تماس صوتی) خودکار تنظیم می‌شوند.", 13f, "#94A3B8"),
             button("برنامه‌های خارج از VPN") { pickApps() },
-            button("خاموش کردن بهینه‌سازی باتری (برای قطع نشدن)") {
-                runCatching { startActivity(Intent(android.provider.Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS)) }
-            },
-            toggle("خروجی غیر از ایران", "notIR", true) { restartNote() },
-            toggle("بستن UDP برای پایداری (تماس صوتی و تصویری کار نمی‌کند)", "blockUdp", true) { restartNote() },
+            button("خاموش کردن بهینه‌سازی باتری (برای قطع نشدن)") { battery() },
             toggle("اعلان خودکار نسخه‌ی تازه", "autoUpdate", true) { Updater.schedule(this, it) },
             toggle("بررسی آپدیت بدون تونل هم مجاز باشد", "directUpdate", true),
             button("بررسی آپدیت") { Updater.check(this) },
@@ -101,7 +136,7 @@ class MainActivity : Activity() {
         val list = AetherService.allModes(prefs.getBoolean("ai", false))
         val names = listOf("خودکار") + list.map { it.first }
         AlertDialog.Builder(this).setItems(names.toTypedArray()) { _, n ->
-            prefs.edit().putString("fixed", if (n == 0) "" else names[n]).apply(); restartNote(); settings()
+            prefs.edit().putString("fixed", if (n == 0) "" else names[n]).apply(); apply(); settings()
         }.show()
     }
 
@@ -170,6 +205,6 @@ class MainActivity : Activity() {
     @Deprecated("Deprecated in Java")
     override fun onBackPressed() { if (inSettings) home() else super.onBackPressed() }
 
-    override fun onResume() { super.onResume(); ui.post(refresh) }
+    override fun onResume() { super.onResume(); if (!inSettings) home(); ui.post(refresh) }
     override fun onPause() { ui.removeCallbacks(refresh); super.onPause() }
 }

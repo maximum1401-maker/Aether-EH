@@ -59,7 +59,7 @@ object Updater {
             val found = latest(a)
             if (found == null) { if (!silent) toast(a, "همین نسخه تازه‌ترین است") }
             else a.runOnUiThread {
-                if (!a.isFinishing) AlertDialog.Builder(a).setTitle("نسخه‌ی ${found.first} آماده است")
+                if (!a.isFinishing && !a.isDestroyed) AlertDialog.Builder(a).setTitle("نسخه‌ی ${found.first} آماده است")
                     .setPositiveButton("دانلود و نصب") { _, _ -> install(a, found.second) }
                     .setNegativeButton("بعداً", null).show()
             }
