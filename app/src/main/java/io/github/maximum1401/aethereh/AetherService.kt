@@ -58,6 +58,10 @@ class AetherService : VpnService() {
     }
 
     private var core: Process? = null
+    // زمان‌هایی که هسته گفته تونلش مرده و دارد از نو می‌سازد
+    private val deaths = java.util.concurrent.CopyOnWriteArrayList<Long>()
+    private val rebuilt = Regex("(WireGuard|MASQUE|gool|masque-in-masque) tunnel (closed|ended).*reconnecting")
+    private val registered = java.util.Collections.synchronizedSet(mutableSetOf<String>())   // ثبت‌های امتحان‌شده
     private var tun: ParcelFileDescriptor? = null
     private var netCallback: ConnectivityManager.NetworkCallback? = null
     private var wake: PowerManager.WakeLock? = null
@@ -65,7 +69,7 @@ class AetherService : VpnService() {
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         when (intent?.action) {
-            "reconnect" -> { if (running) kick = true else stopSelf(); return START_NOT_STICKY }
+            "reconnect" -> { if (running) { kick = true; return START_STICKY }; stopSelf(); return START_NOT_STICKY }
             "stop" -> { shutdown(); return START_NOT_STICKY }
         }
         if (running) return START_STICKY
@@ -81,6 +85,7 @@ class AetherService : VpnService() {
         val list = if (ai) AI_MODES else MODES
         val fixed = allModes(ai).filter { it.first == prefs.getString("fixed", "") }
         val id = ++session
+        registered.clear()
         val previous = worker
         watchNetwork()
         worker = thread {
@@ -168,7 +173,11 @@ class AetherService : VpnService() {
 
     /** رتبه‌ی تست، بعد روش‌های ناپایدار عقب می‌روند؛ زاپاس‌ها همیشه آخرند. */
     private fun ordered(ai: Boolean): List<Pair<String, String>> {
-        val main = ranked(if (ai) AI_MODES else MODES, ai).sortedBy { penalty(it.first) }
+        var main = ranked(if (ai) AI_MODES else MODES, ai).sortedBy { penalty(it.first) }
+        // با «خروجی غیر از ایران»، MASQUE و WireGuard ساده معمولاً رد می‌شوند؛ پس آخر از همه
+        // فقط تا وقتی تست سرعت نگرفته‌ایم؛ و روش جریمه‌شده جلوتر از روش سالم نمی‌رود
+        if (!ai && saved("rank").isEmpty() && getSharedPreferences("s", MODE_PRIVATE).getBoolean("notIR", true))
+            main = main.sortedWith(compareBy<Pair<String, String>>({ penalty(it.first) }, { !it.second.startsWith("--gool") }))
         return main + allModes(ai).filter { it in FALLBACKS }
     }
 
@@ -283,6 +292,7 @@ class AetherService : VpnService() {
         var retries = 0
         var short = 0       // قطعی‌های زودهنگام پشت سر هم
         var failed = 0      // روش‌های وصل‌نشده پشت سر هم
+        var dropped = ""    // روشی که آخرین بار زود قطع شد
         var lastUpdateCheck = 0L
         if (Os.sysconf(OsConstants._SC_PAGESIZE) > 4096) log("هشدار: صفحه‌ی ۱۶ کیلوبایتی؛ Psiphon شاید اجرا نشود")
         while (id == session) {
@@ -293,7 +303,7 @@ class AetherService : VpnService() {
                 modes = fixed.ifEmpty { ordered(ai) }
                 known = saved("last")
                 i = modes.indexOfFirst { it.first == known && penalty(it.first) == 0 }.coerceAtLeast(0)
-                retries = 0; short = 0; failed = 0
+                retries = 0; short = 0; failed = 0; dropped = ""
                 hurry = true
             }
             val (name, args) = modes[i % modes.size]
@@ -330,11 +340,16 @@ class AetherService : VpnService() {
                     var since6 = System.currentTimeMillis()
                     var stalled = false
                     var lastBulk = 0L
+                    var unstable = false
                     while (id == session && !kick && fails < (if (stalled) 2 else 3) && core?.isAlive == true) {
                         Thread.sleep(2000)
                         // تست از تونل رد نمی‌شود؛ پس زنده بودن خود تونل جدا بررسی می‌شود
                         if (!TProxyService.TProxyIsRunning()) { log("تونل متوقف شد"); break }
                         ticks++
+                        if (fixed.isEmpty() && deaths.count { it > System.currentTimeMillis() - 120_000 } >= 2) {
+                            unstable = true
+                            break
+                        }
                         // آمار تونل: اگر داده می‌رود ولی چیزی برنمی‌گردد، زود بررسی کن
                         val span = System.currentTimeMillis() - since6
                         if (span >= 6000) {
@@ -368,14 +383,27 @@ class AetherService : VpnService() {
                         else short = 0
                     }
                     if (minutes >= 15) setPenalty(name, 0)
+                    // دو قطعی زود پشت سر هم، یا تونلی که مدام می‌میرد: روش بعدی
+                    if (!kick && !lineLost && id == session) {
+                        val again = minutes < 5 && dropped == name
+                        dropped = if (minutes < 5) name else ""
+                        if (fixed.isEmpty() && (unstable || again)) {
+                            log("$name ناپایدار است" + (if (unstable) " (تونل دو بار مرد)" else " (دو قطعی زود)") + "؛ روش بعدی")
+                            // قطعی زیر ۵ دقیقه بالاتر جریمه شده است
+                            if (minutes >= 5) setPenalty(name, penalty(name) + 1)
+                            retries = 0; dropped = ""
+                        }
+                    }
                 } else if (skip && id == session) {
                     log("$name وصل شد ولی سرویس‌های هوش مصنوعی خروجی آن را نپذیرفتند")
                     failed++; retries = 0
                 } else if (id == session && !kick) {
                     if (lineUp()) {
                         log("$name وصل نشد")
+                        if (registerViaPsiphon(id, args)) continue   // همان روش، با هویت تازه
+                        if (id != session) break
                         // تلاش کوتاه جریمه ندارد؛ در دور بعد با مهلت کامل امتحان می‌شود
-                        if (!quickTry) { failed++; setPenalty(name, penalty(name) + 1) }
+                        if (!quickTry && !kick) { failed++; setPenalty(name, penalty(name) + 1) }
                     }
                     else lineLost = true
                 }
@@ -396,6 +424,51 @@ class AetherService : VpnService() {
                 try { Thread.sleep(5000) } catch (x: InterruptedException) { break }
             }
         }
+    }
+
+    /**
+     * اگر هویت لازم برای این روش ساخته نشده (ثبت WARP روی این خط مسدود است)، آن را یک بار
+     * از داخل Psiphon ثبت می‌کند. WireGuard و MASQUE هر کدام هویت خودشان را دارند؛ Gool علاوه بر MASQUE یک هویت دوم می‌خواهد.
+     * true یعنی هویت تازه ساخته شد و همان روش دوباره امتحان شود.
+     */
+    private fun registerViaPsiphon(id: Int, args: String): Boolean {
+        if ("--psiphon-only" in args || "--tor-only" in args) return false
+        val flags = args.split(" ")
+        val kind = when {
+            "--wg" in flags -> "wg"
+            "--gool" in flags -> "gool"      // هویت MASQUE به‌علاوه‌ی هویت دوم Gool
+            else -> "masque"
+        }
+        val needed = when (kind) {
+            "wg" -> listOf("aether.toml")
+            "gool" -> listOf("aether-masque.toml", "aether-masque-gool.toml")
+            else -> listOf("aether-masque.toml")
+        }.map { File(filesDir, it) }
+        if (needed.all { it.exists() } || kind in registered) return false
+        registered += kind
+        stopCore(id)
+        show(id, "ثبت هویت از داخل Psiphon…")
+        log("هویت WARP ساخته نشده؛ ثبت از داخل Psiphon")
+        val lib = applicationInfo.nativeLibraryDir
+        synchronized(this) {
+            if (id != session) return false
+            val pb = ProcessBuilder("$lib/libaether.so", "--register", kind, "--psiphon-reverse",
+                "--psiphon-bin", "$lib/libpsiphon.so", "--config", "${filesDir}/aether.toml")
+                .directory(filesDir).redirectErrorStream(true)
+            pb.environment()["HOME"] = filesDir.path
+            pb.environment()["TMPDIR"] = cacheDir.path
+            val p = pb.start()
+            p.outputStream.close()
+            core = p
+            thread { runCatching { p.inputStream.bufferedReader().forEachLine { log(it) } } }
+        }
+        val deadline = System.currentTimeMillis() + 180_000
+        while (id == session && !kick && core?.isAlive == true && System.currentTimeMillis() < deadline) Thread.sleep(2000)
+        stopCore(id)
+        val made = needed.all { it.exists() }
+        if (kick && !made) registered -= kind      // با عوض شدن شبکه نیمه‌کاره ماند
+        log(if (made) "هویت ساخته شد" else "ثبت از داخل Psiphon هم موفق نشد")
+        return made
     }
 
     private fun timeoutFor(args: String) = when {
@@ -437,7 +510,15 @@ class AetherService : VpnService() {
         val p = pb.start()
         p.outputStream.close()
         core = p
-        thread { runCatching { p.inputStream.bufferedReader().forEachLine { log(it) } } }
+        deaths.clear()
+        thread {
+            runCatching {
+                p.inputStream.bufferedReader().forEachLine {
+                    log(it)
+                    if (core === p && rebuilt.containsMatchIn(it)) deaths.add(System.currentTimeMillis())
+                }
+            }
+        }
     }
 
     @Synchronized
