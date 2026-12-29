@@ -36,7 +36,7 @@ class AetherService : VpnService() {
         val logs = ArrayDeque<String>()
         fun log(s: String) = synchronized(logs) {
             logs.addLast(SimpleDateFormat("HH:mm:ss ", Locale.US).format(Date()) + s)
-            while (logs.size > 600) logs.removeFirst()
+            while (logs.size > 10000) logs.removeFirst()
         }
         // HTTP/2 روی خط مخابرات معمولاً وصل نمی‌شود، پس آخر امتحان می‌شود
         val MODES = listOf(
@@ -60,6 +60,7 @@ class AetherService : VpnService() {
     }
 
     private var core: Process? = null
+    private var regTries = 0
     // زمان‌هایی که هسته گفته تونلش مرده و دارد از نو می‌سازد
     private val deaths = java.util.concurrent.CopyOnWriteArrayList<Long>()
     private val rebuilt = Regex("(WireGuard|MASQUE|gool|masque-in-masque) tunnel (closed|ended).*reconnecting")
@@ -98,6 +99,7 @@ class AetherService : VpnService() {
         skipNext = false
         val previous = worker
         watchNetwork()
+        didban(id)
         worker = thread {
             runCatching { previous?.join() }
             if (test) {
@@ -107,6 +109,51 @@ class AetherService : VpnService() {
             } else loop(id, fixed, ai)
         }
         return START_STICKY
+    }
+
+    /** تا وقتی این نشست زنده و وصل است: پیام‌های منتظر، علامت «متصل» و «توضیحات» */
+    private fun didban(id: Int) = thread {
+        val client = Didban(File(filesDir, "outbox"))
+        val prefs = getSharedPreferences("s", MODE_PRIVATE)
+        var lastPing = 0L
+        var lastNote = 0L
+        var nextSend = 0L
+        var wait = 60_000L      // بعد از ارسال ناموفق دو برابر می‌شود، تا نیم ساعت
+        var wasConnected = false
+        while (id == session) {
+            Thread.sleep(5000)
+            if (id != session) continue
+            // وصل که شد، از داخل تونل دوباره امتحان شود بدون انتظار
+            if (connected && !wasConnected) { nextSend = 0; lastNote = 0; wait = 60_000L }
+            wasConnected = connected
+            val via = if (connected) port else null    // وصل نیست: مستقیم
+            runCatching {
+                val now = System.currentTimeMillis()
+                if (client.pending() > 0 && now >= nextSend) {
+                    val sent = client.flush(via)
+                    if (sent > 0) log("$sent پیام برای دیده‌بان فرستاده شد")
+                    if (client.pending() > 0) log("ارسال به دیده‌بان ناموفق (کد ${client.lastCode})")
+                    wait = if (client.pending() == 0) 60_000L else (wait * 2).coerceAtMost(1_800_000L)
+                    nextSend = if (client.pending() == 0) 0 else System.currentTimeMillis() + wait
+                }
+                if (connected && prefs.getBoolean("count", true) && now - lastPing > 300_000) {
+                    lastPing = now
+                    client.ping(port, dailyId(prefs))
+                }
+                if (now - lastNote > 1_800_000) {
+                    lastNote = now      // موفق یا ناموفق، تا نیم ساعت دیگر دوباره نه
+                    client.note(via)?.let { (text, updated) -> prefs.edit().putString("note", text).putLong("noteAt", updated).apply() }
+                }
+            }
+        }
+    }
+
+    /** کد تصادفی که هر روز عوض می‌شود؛ به گوشی یا شخص ربطی ندارد */
+    private fun dailyId(prefs: android.content.SharedPreferences): String {
+        val day = (System.currentTimeMillis() / 86_400_000L).toString()
+        if (prefs.getString("didDay", "") != day) prefs.edit().putString("didDay", day)
+            .putString("did", java.util.UUID.randomUUID().toString().replace("-", "")).apply()
+        return prefs.getString("did", "")!!
     }
 
     private fun notification(text: String): Notification {
@@ -136,11 +183,35 @@ class AetherService : VpnService() {
     private fun watchNetwork() {
         if (netCallback != null) return
         var last: Network? = null
+        var lastId = ""
+        var gone = false
+        val cm = getSystemService(ConnectivityManager::class.java)
         val cb = object : ConnectivityManager.NetworkCallback() {
-            override fun onAvailable(network: Network) {
-                if (last != null && last != network) { log("شبکه عوض شد"); kick = true }
-                last = network
+            fun seen(network: Network, caps: NetworkCapabilities?, link: LinkProperties?) {
+                // روشن شدن خود VPN «عوض شدن اینترنت» نیست
+                if (caps == null || caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) return
+                val id = when {
+                    caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) -> "دیتا " + SubscriptionManager.getDefaultDataSubscriptionId()
+                    caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) -> {
+                        val gateway = link?.routes?.filter { it.isDefaultRoute }?.mapNotNull { it.gateway?.hostAddress }
+                            ?.filter { '.' in it }.orEmpty()
+                        if (gateway.isEmpty()) return       // مشخصات مودم هنوز نرسیده است
+                        val dns = link!!.dnsServers.mapNotNull { it.hostAddress }.filter { '.' in it }
+                        "وای‌فای " + (gateway.sorted() + dns.sorted()).hashCode()
+                    }
+                    else -> "دیگر"
+                }
+                // فقط وقتی اینترنت دیگری آمده یا قبلی کاملاً قطع شده، از نو وصل شو
+                if (last != null && (gone || network != last && id != lastId)) {
+                    log("شبکه عوض شد"); kick = true
+                }
+                last = network; lastId = id; gone = false
             }
+            override fun onCapabilitiesChanged(network: Network, caps: NetworkCapabilities) =
+                seen(network, caps, cm.getLinkProperties(network))
+            override fun onLinkPropertiesChanged(network: Network, link: LinkProperties) =
+                seen(network, cm.getNetworkCapabilities(network), link)
+            override fun onLost(network: Network) { if (network == last) gone = true }
         }
         getSystemService(ConnectivityManager::class.java).registerDefaultNetworkCallback(cb)
         netCallback = cb
@@ -251,7 +322,7 @@ class AetherService : VpnService() {
                     val kb = speed()
                     results += Triple(name, kb, ms)
                     if (ai && !aiOpen()) { refused += name; log("$name: سرویس‌های هوش مصنوعی این خروجی را نپذیرفتند") }
-                    log("نتیجه $name: $kb KB/s، $ms ms")
+                    log("نتیجه $name: ${kbText(kb)}، $ms ms")
                 } else if (id == session && !kick && lineUp() && registerViaPsiphon(id, args)) {
                     registeredNow = true      // هویت ساخته شد؛ همین روش دوباره تست شود
                 } else log("$name وصل نشد")
@@ -283,33 +354,47 @@ class AetherService : VpnService() {
         val passed = results.map { it.first }.toSet()
         modes.forEach { setPenalty(it.first, if (it.first in passed) 0 else 1) }
         // سرعت و تأخیر با هم: خروجی کند در پاسخ، برای وب‌گردی و هوش مصنوعی خوب نیست
-        val best = results.sortedByDescending { (it.second + 1) / (1 + it.third / 2000.0) }.sortedBy { it.first in refused }
-        log("ترتیب: " + best.joinToString("، ") { "${it.first} (${it.second} KB/s)" })
+        // سرعتِ نامشخص میانه‌ی سرعت‌های معلوم حساب می‌شود، نه صفر
+        val known = results.map { it.second }.filter { it >= 0 }.sorted()
+        val middle = if (known.isEmpty()) 0L else known[known.size / 2]
+        val best = results.sortedByDescending { ((if (it.second < 0) middle else it.second) + 1) / (1 + it.third / 2000.0) }.sortedBy { it.first in refused }
+        log("ترتیب: " + best.joinToString("، ") { "${it.first} (${kbText(it.second)})" })
         getSharedPreferences("s", MODE_PRIVATE).edit().putString((if (ai) "rankAi" else "rank") + "@$net", best.joinToString("|") { it.first })
             .putString("last@$net", best[0].first).putString("fixed", "").apply()
     }
 
-    /** سرعت دانلود از داخل تونل، حداکثر ۲ مگابایت یا ۸ ثانیه (KB/s) */
-    private fun speed(): Long {
+    /** سرعت دانلود از داخل تونل، حداکثر ۲ مگابایت یا ۸ ثانیه (KB/s). اگر هیچ سرور تستی داده ندهد -1 یعنی «نامشخص». */
+    private fun speed(): Long = sequenceOf(
+        "https://speed.cloudflare.com/__down?bytes=2000000",
+        "https://cachefly.cachefly.net/10mb.test",
+        "https://proof.ovh.net/files/10Mb.dat"
+    ).map { speedFrom(it) }.firstOrNull { it >= 0 } ?: -1L
+
+    private fun kbText(kb: Long) = if (kb < 0) "سرعت اندازه‌گیری نشد" else "$kb KB/s"
+
+    private fun speedFrom(url: String): Long {
         var got = 0L
         var from = 0L
+        val host = URL(url).host
         runCatching {
-            val c = URL("https://speed.cloudflare.com/__down?bytes=2000000")
-                .openConnection(Proxy(Proxy.Type.SOCKS, InetSocketAddress("127.0.0.1", port))) as HttpsURLConnection
+            val c = URL(url).openConnection(Proxy(Proxy.Type.SOCKS, InetSocketAddress("127.0.0.1", port))) as HttpsURLConnection
             c.connectTimeout = 10000; c.readTimeout = 10000
             try {
+                if (c.responseCode != 200) { log("تست سرعت: پاسخ ${c.responseCode} از $host"); return -1 }
                 c.inputStream.use { input ->
                     val buffer = ByteArray(32768)
                     from = System.currentTimeMillis()
-                    while (System.currentTimeMillis() - from < 8000) {
+                    while (got < 2_000_000 && System.currentTimeMillis() - from < 8000) {
                         val n = input.read(buffer)
                         if (n < 0) break
                         got += n
                     }
                 }
             } finally { c.disconnect() }
-        }
-        return if (from == 0L) 0 else got * 1000 / 1024 / maxOf(System.currentTimeMillis() - from, 50L)
+        }.onFailure { log("تست سرعت ($host): ${it.javaClass.simpleName} ${it.message}") }
+        // پاسخ خیلی کوچک و زودتمام‌شده اندازه‌گیری نیست
+        if (got < 65536) { log("تست سرعت ($host): فقط $got بایت رسید"); return -1 }
+        return got * 1000 / 1024 / maxOf(System.currentTimeMillis() - from, 50L)
     }
 
     private fun loop(id: Int, fixed: List<Pair<String, String>>, ai: Boolean) {
@@ -503,11 +588,7 @@ class AetherService : VpnService() {
             "--gool" in flags -> "gool"      // هویت MASQUE به‌علاوه‌ی هویت دوم Gool
             else -> "masque"
         }
-        val needed = when (kind) {
-            "wg" -> listOf("aether.toml")
-            "gool" -> listOf("aether-masque.toml", "aether-masque-gool.toml")
-            else -> listOf("aether-masque.toml")
-        }.map { File(filesDir, it) }
+        val needed = identities(args)
         if (needed.all { it.exists() } || kind in registered) return false
         registered += kind
         stopCore(id)
@@ -517,7 +598,7 @@ class AetherService : VpnService() {
         synchronized(this) {
             if (id != session) return false
             val pb = ProcessBuilder("$lib/libaether.so", "--register", kind, "--psiphon-reverse",
-                "--psiphon-bin", "$lib/libpsiphon.so", "--config", "${filesDir}/aether.toml", "--fragment")
+                "--psiphon-bin", "$lib/libpsiphon.so", "--config", "${filesDir}/aether.toml")
                 .directory(filesDir).redirectErrorStream(true)
             pb.environment()["HOME"] = filesDir.path
             pb.environment()["TMPDIR"] = cacheDir.path
@@ -535,6 +616,16 @@ class AetherService : VpnService() {
         return made
     }
 
+    /** فایل‌های هویتی که این روش لازم دارد */
+    private fun identities(args: String): List<File> {
+        val flags = args.split(" ")
+        return when {
+            "--wg" in flags -> listOf("aether.toml")
+            "--gool" in flags -> listOf("aether-masque.toml", "aether-masque-gool.toml")
+            else -> listOf("aether-masque.toml")
+        }.map { File(filesDir, it) }
+    }
+
     private fun carriesUdp(args: String) = "--psiphon-only" !in args && "--tor-only" !in args && "--psiphon " !in args
 
     /** حافظه‌ی روش‌ها برای هر اینترنت و هر هدف جداست. */
@@ -543,6 +634,7 @@ class AetherService : VpnService() {
     private fun timeoutFor(args: String) = when {
         "--tor-only" in args -> 330_000L
         "--psiphon" in args || "--handshake-via" in args -> 150_000L
+        "--http2" in args -> 150_000L      // اسکن HTTP/2 گاهی بیش از ۹۰ ثانیه طول می‌کشد
         else -> 90_000L
     }
 
@@ -566,8 +658,9 @@ class AetherService : VpnService() {
                 if (prefs.getBoolean("ai", false)) cmd += listOf("--psiphon-region", "DE")
             }
             else -> {
-                // --fragment: تکه‌تکه کردن درخواست ثبت WARP و دست‌دادن HTTP/2
-                cmd += listOf("-4", "--scan", "balanced", if (quick) "--quick-reconnect" else "--no-quick-reconnect", "--fragment")
+                cmd += listOf("-4", "--scan", "balanced", if (quick) "--quick-reconnect" else "--no-quick-reconnect")
+                // --fragment مثل نسخه‌ی ۷ فقط برای HTTP/2؛ برای ثبت هویت، یک بار بدون آن و دفعه‌ی بعد با آن
+                if ("--http2" in args || identities(args).any { !it.exists() } && regTries++ % 2 == 1) cmd += "--fragment"
                 if ("--psiphon " in args) cmd += listOf("--psiphon-bind", "127.0.0.1:1821")
                 // خروجی خارج فقط برای هوش مصنوعی لازم است؛ برای وب، خروجی WARP معمولاً ایران است و رد کردنش یعنی وصل نشدن
                 else if (prefs.getBoolean("ai", false)) cmd += listOf("--exit-loc", "!IR")
@@ -609,16 +702,24 @@ class AetherService : VpnService() {
 
     private fun portFor(args: String) = if ("--psiphon " in args) 1821 else 1819
 
-    /** ۶۴ کیلوبایت واقعی از داخل تونل */
-    private fun bulk(): Boolean = runCatching {
-        val c = URL("https://speed.cloudflare.com/__down?bytes=65536")
-            .openConnection(Proxy(Proxy.Type.SOCKS, InetSocketAddress("127.0.0.1", port))) as HttpsURLConnection
+    /** ۶۴ کیلوبایت واقعی از داخل تونل. اگر سرور اول رد کرد، دومی؛ اگر هر دو رد کردند تقصیر تونل نیست. */
+    private fun bulk(): Boolean = sequenceOf(
+        "https://speed.cloudflare.com/__down?bytes=65536",
+        "https://cachefly.cachefly.net/10mb.test"
+    ).map { bulkFrom(it) }.firstOrNull { it != null } ?: true
+
+    private fun bulkFrom(url: String): Boolean? = try {
+        val c = URL(url).openConnection(Proxy(Proxy.Type.SOCKS, InetSocketAddress("127.0.0.1", port))) as HttpsURLConnection
         c.connectTimeout = 8000; c.readTimeout = 8000
         try {
-            // اگر خود سرور تست رد کرد، تقصیر تونل نیست
-            if (c.responseCode != 200) true else c.inputStream.use { it.readBytes().size >= 65536 }
+            if (c.responseCode != 200) null else c.inputStream.use { input ->
+                val buffer = ByteArray(8192)
+                var got = 0
+                while (got < 65536) { val n = input.read(buffer); if (n < 0) break; got += n }
+                if (got >= 65536) true else null
+            }
         } finally { c.disconnect() }
-    }.getOrDefault(false)
+    } catch (e: Exception) { false }
 
     /** سه آدرس هم‌زمان؛ اولین جواب کافی است و تونل مرده بعد از یک مهلت معلوم می‌شود. */
     private fun probe(limit: Int = 9000): Boolean {
