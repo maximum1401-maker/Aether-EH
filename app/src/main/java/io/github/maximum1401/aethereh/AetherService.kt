@@ -31,23 +31,78 @@ class AetherService : VpnService() {
         @Volatile private var session = 0
         @Volatile private var kick = false
         @Volatile private var skipNext = false     // دکمه‌ی «روش بعدی»
-        @Volatile private var testing = false
+        @Volatile var testing = false
+            private set
+        @Volatile var current = ""      // روشی که همین حالا تست می‌شود
+            private set
         private var worker: Thread? = null
         val logs = ArrayDeque<String>()
         fun log(s: String) = synchronized(logs) {
+            // Psiphon برای هر بسته‌ی UDP این خط را می‌نویسد؛ بی‌ضرر است و گزارش را پر می‌کرد
+            if ("SOCKS message field command was 0x05" in s) return@synchronized
             logs.addLast(SimpleDateFormat("HH:mm:ss ", Locale.US).format(Date()) + s)
             while (logs.size > 10000) logs.removeFirst()
         }
-        // HTTP/2 روی خط مخابرات معمولاً وصل نمی‌شود، پس آخر امتحان می‌شود
+        // «یوتیوب و شبکه‌ها»: همه‌ی روش‌های عمومی. HTTP/2 روی خط مخابرات معمولاً وصل نمی‌شود
         val MODES = listOf(
             "MASQUE HTTP/3" to "--masque", "WireGuard" to "--wg",
             "MASQUE HTTP/2" to "--masque --http2", "Gool" to "--gool",
-            "Gool GB" to "--gool --nat64 GB", "Gool FI" to "--gool --nat64 FI")
+            "Gool GB" to "--gool --nat64 GB", "آلمان تک‌لایه" to "--masque --handshake-via DE")
+        // «هوش مصنوعی»: فقط روش‌هایی که در آزمایش کاربر سایت‌های هوش مصنوعی را باز کردند.
+        // «Psiphon آلمان» همان خروجی «وایرگارد + آلمان» است، روی خطی که وایرگارد ندارد
         val AI_MODES = listOf(
-            "آلمان تک‌لایه" to "--masque --handshake-via DE", "Gool" to "--gool",
+            "وایرگارد + آلمان" to "--wg --psiphon --psiphon-region DE",
+            "Psiphon آلمان" to "--masque --psiphon --psiphon-region DE",
             "هلند تک‌لایه" to "--masque --handshake-via NL",
-            "Gool GB" to "--gool --nat64 GB", "Gool FI" to "--gool --nat64 FI",
-            "Psiphon آلمان" to "--masque --psiphon --psiphon-region DE")
+            "Gool FI" to "--gool --nat64 FI")
+
+        /** دو خروجی آلمان Gemini را هم باز می‌کنند؛ پس اگر کار کنند جلوترند */
+        fun tier(name: String) = if (name == "وایرگارد + آلمان" || name == "Psiphon آلمان") 0 else 1
+
+        /** انتخاب دستی برای هر اینترنت و هر دکمه جداست؛ خالی یعنی خودکار */
+        fun fixedKey(net: String) = "fixed@$net"
+
+        /** علامت هر روش روی هر اینترنت و هر دکمه جدا نگه داشته می‌شود */
+        fun markKey(name: String, net: String) = "mark_$name@$net"
+        /** حافظه‌ی روش‌ها برای هر اینترنت و هر هدف جداست. */
+        fun netFor(network: String, ai: Boolean) = if (ai) "$network#ai" else network
+
+        /** ترتیبی که «خودکار» همین حالا دنبال می‌کند (اینترنت و هدف، نام روش‌ها) */
+        @Volatile var plan = "" to emptyList<String>()
+            private set
+
+        /** هر ۶ ساعت یک پله از جریمه‌ی قدیمی بخشیده می‌شود. */
+        fun penaltyOf(prefs: android.content.SharedPreferences, name: String, net: String): Int {
+            val value = prefs.getInt("pen_$name@$net", 0)
+            val age = System.currentTimeMillis() - prefs.getLong("penAt_$name@$net", 0)
+            return (value - (age / (6 * 3600_000L)).coerceIn(0, 3).toInt()).coerceAtLeast(0)
+        }
+
+        private fun savedOf(prefs: android.content.SharedPreferences, key: String, net: String) =
+            prefs.getString("$key@$net", null) ?: prefs.getString(key, "")!!
+
+        /** روش‌هایی که در آخرین تست این اینترنت کار کردند؛ بدون تست، آخرین روش موفق */
+        fun testedNames(prefs: android.content.SharedPreferences, net: String, ai: Boolean): List<String> {
+            val names = (if (ai) AI_MODES else MODES).map { it.first }
+            return savedOf(prefs, if (ai) "rankAi" else "rank", net).split("|").filter { it in names }
+        }
+
+        private fun rankedNames(prefs: android.content.SharedPreferences, net: String, ai: Boolean): List<String> {
+            val names = (if (ai) AI_MODES else MODES).map { it.first }
+            val tested = testedNames(prefs, net, ai)
+            val last = savedOf(prefs, "last", net).takeIf { it in names && (!ai || tier(it) == 0) }
+            return tested.ifEmpty { listOfNotNull(last) }
+        }
+
+        /** یک ترتیب مشترک برای اتصال خودکار و فهرست صفحه */
+        fun tryOrder(prefs: android.content.SharedPreferences, net: String, ai: Boolean): List<String> {
+            val main = Rank.order((if (ai) AI_MODES else MODES).map { it.first }, rankedNames(prefs, net, ai),
+                { penaltyOf(prefs, it, net) > 0 || ai && prefs.getString(markKey(it, net), "") == "refused" },
+                { if (ai) tier(it) else 0 })
+            val spare = allModes(ai).map { it.first }.filter { n -> FALLBACKS.any { it.first == n } }
+            // اگر سه روش WARP جواب نداد، یک بار Psiphon؛ نه بعد از ۹ دقیقه
+            return if (ai) main + spare else main.take(3) + spare.take(1) + main.drop(3) + spare.drop(1)
+        }
 
         // زاپاس‌ها از WARP رد نمی‌شوند؛ وقتی بقیه وصل نشدند به کار می‌آیند
         val FALLBACKS = listOf(
@@ -60,6 +115,10 @@ class AetherService : VpnService() {
     }
 
     private var core: Process? = null
+    private val drops = java.util.concurrent.atomic.AtomicInteger()   // تونل‌های مرده از شروع هسته
+    private val torn = Regex("tunnel (closed|ended)")
+    private val noGateway = java.util.concurrent.atomic.AtomicInteger()
+    private var fastUrl: String? = null      // سرور تست سرعتی که آخرین بار جواب داد
     private var regTries = 0
     // زمان‌هایی که هسته گفته تونلش مرده و دارد از نو می‌سازد
     private val deaths = java.util.concurrent.CopyOnWriteArrayList<Long>()
@@ -75,9 +134,10 @@ class AetherService : VpnService() {
             // «روش بعدی» و «هدف یا روش عوض شد»
             "next", "apply" -> {
                 if (!running) { stopSelf(); return START_NOT_STICKY }
-                if (testing && intent.action == "next") return START_STICKY
                 if (intent.action == "next") skipNext = true
-                kick = true
+                // وسط تست، «روش بعدی» فقط همین روش را رد می‌کند و تست ادامه دارد
+                // وسط تست، عوض کردن دکمه یا انتخاب روش تست را خراب نمی‌کند
+                if (!testing) kick = true
                 return START_STICKY
             }
             "stop" -> { shutdown(); return START_NOT_STICKY }
@@ -92,8 +152,7 @@ class AetherService : VpnService() {
             .newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "AetherEH:vpn").apply { setReferenceCounted(false); acquire() }
         val ai = prefs.getBoolean("ai", false)
         val test = intent?.action == "test"
-        val list = if (ai) AI_MODES else MODES
-        val fixed = allModes(ai).filter { it.first == prefs.getString("fixed", "") }
+        prefs.edit().remove("fixed").apply()     // انتخاب دستیِ نسخه‌ی آزمایشی قبلی، مشترک بین همه‌ی اینترنت‌ها بود
         val id = ++session
         registered.clear()
         skipNext = false
@@ -104,9 +163,9 @@ class AetherService : VpnService() {
             runCatching { previous?.join() }
             if (test) {
                 testing = true
-                try { testModes(id, list, ai) } catch (e: InterruptedException) { return@thread } finally { testing = false }
-                loop(id, emptyList(), ai)
-            } else loop(id, fixed, ai)
+                try { testModes(id, ai) } catch (e: InterruptedException) { return@thread } finally { testing = false; current = "" }
+                loop(id, ai)
+            } else loop(id, ai)
         }
         return START_STICKY
     }
@@ -114,6 +173,7 @@ class AetherService : VpnService() {
     /** تا وقتی این نشست زنده و وصل است: پیام‌های منتظر، علامت «متصل» و «توضیحات» */
     private fun didban(id: Int) = thread {
         val client = Didban(File(filesDir, "outbox"))
+        var lastLearn = 0L
         val prefs = getSharedPreferences("s", MODE_PRIVATE)
         var lastPing = 0L
         var lastNote = 0L
@@ -132,7 +192,7 @@ class AetherService : VpnService() {
                 if (client.pending() > 0 && now >= nextSend) {
                     val sent = client.flush(via)
                     if (sent > 0) log("$sent پیام برای دیده‌بان فرستاده شد")
-                    if (client.pending() > 0) log("ارسال به دیده‌بان ناموفق (کد ${client.lastCode})")
+                    if (client.pending() > 0) log("ارسال به دیده‌بان ناموفق (کد ${client.lastCode}) ${client.trail}")
                     wait = if (client.pending() == 0) 60_000L else (wait * 2).coerceAtMost(1_800_000L)
                     nextSend = if (client.pending() == 0) 0 else System.currentTimeMillis() + wait
                 }
@@ -142,8 +202,11 @@ class AetherService : VpnService() {
                 }
                 if (now - lastNote > 1_800_000) {
                     lastNote = now      // موفق یا ناموفق، تا نیم ساعت دیگر دوباره نه
-                    client.note(via)?.let { (text, updated) -> prefs.edit().putString("note", text).putLong("noteAt", updated).apply() }
+                    val got = client.note(via)
+                    got?.let { (text, updated) -> prefs.edit().putString("note", text).putLong("noteAt", updated).apply() }
+                    if (got == null) log("توضیحات گرفته نشد" + if (via == null) " (مستقیم: ${client.trail})" else "")
                 }
+                if (now - lastLearn > 600_000) { lastLearn = now; Phone.learn(this, client) }
             }
         }
     }
@@ -222,58 +285,53 @@ class AetherService : VpnService() {
         netCallback = null
     }
 
-    /** نشانه‌ی اینترنت فعلی (اپراتور یا وای‌فای)، یا null وقتی شبکه‌ای نیست. */
-    private fun netKey(): String? = runCatching {
-        val cm = getSystemService(ConnectivityManager::class.java)
-        val n = cm.activeNetwork ?: return null
-        val caps = cm.getNetworkCapabilities(n) ?: return null
-        when {
-            caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) -> {
-                val sim = SubscriptionManager.getDefaultDataSubscriptionId()
-                "sim-" + getSystemService(TelephonyManager::class.java).createForSubscriptionId(sim).networkOperator
-            }
-            caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) -> {
-                // بدون مجوز موقعیت مکانی: از روی مودم و DNS شناخته می‌شود
-                val link = cm.getLinkProperties(n) ?: return null
-                val gateway = link.routes.filter { it.isDefaultRoute }.mapNotNull { it.gateway?.hostAddress }
-                    .filter { '.' in it }
-                val dns = link.dnsServers.mapNotNull { it.hostAddress }.filter { '.' in it }
-                "wifi-" + (gateway.sorted() + dns.sorted() + listOfNotNull(link.domains)).hashCode()
-            }
-            else -> "other"
-        }
-    }.getOrNull()
+    private fun netKey(): String? = Phone.netKey(this)
+
+    /** هسته آخرین سرور موفق را در یک فایل نگه می‌دارد؛ هر روش و هر اینترنت نسخه‌ی خودش را دارد. */
+    private fun cacheName(args: String): String? = when {
+        "--psiphon-only" in args || "--tor-only" in args -> null
+        "--wg" in args.split(" ") -> "aether-lastconn.toml"
+        else -> "aether-masque-lastconn.toml"
+    }
+
+    private fun stored(method: String, file: String) =
+        File(filesDir, "lc/" + Integer.toHexString("$net|$method".hashCode()) + "-" + file)
+
+    private fun recall(method: String, args: String) {
+        val file = cacheName(args) ?: return
+        runCatching { stored(method, file).takeIf { it.exists() }?.copyTo(File(filesDir, file), overwrite = true) }
+    }
+
+    private fun remember(method: String, args: String) {
+        val file = cacheName(args) ?: return
+        runCatching { File(filesDir, file).takeIf { it.exists() }?.copyTo(stored(method, file), overwrite = true) }
+    }
 
     private fun saved(key: String): String {
         val prefs = getSharedPreferences("s", MODE_PRIVATE)
         return prefs.getString("$key@$net", null) ?: prefs.getString(key, "")!!
     }
 
-    /** ترتیب روش‌ها طبق آخرین تست */
-    private fun ranked(list: List<Pair<String, String>>, ai: Boolean): List<Pair<String, String>> {
-        val order = saved(if (ai) "rankAi" else "rank").split("|")
-        return list.sortedBy { m -> order.indexOf(m.first).let { if (it < 0) order.size else it } }
-    }
-
-    /** رتبه‌ی تست، بعد روش‌های ناپایدار عقب می‌روند؛ زاپاس‌ها همیشه آخرند. */
     private fun ordered(ai: Boolean): List<Pair<String, String>> {
-        val main = ranked(if (ai) AI_MODES else MODES, ai).sortedBy { penalty(it.first) }
-        val spare = allModes(ai).filter { it in FALLBACKS }
-        // اگر سه روش WARP جواب نداد، یک بار Psiphon؛ نه بعد از ۹ دقیقه
-        return main.take(3) + spare.take(1) + main.drop(3) + spare.drop(1)
+        val names = tryOrder(getSharedPreferences("s", MODE_PRIVATE), net, ai)
+        plan = net to names
+        val all = allModes(ai).associateBy { it.first }
+        return names.mapNotNull { all[it] }
     }
 
-    /** هر ۶ ساعت یک پله از جریمه‌ی قدیمی بخشیده می‌شود. */
-    private fun penalty(name: String): Int {
-        val prefs = getSharedPreferences("s", MODE_PRIVATE)
-        val value = prefs.getInt("pen_$name@$net", 0)
-        val age = System.currentTimeMillis() - prefs.getLong("penAt_$name@$net", 0)
-        return (value - (age / (6 * 3600_000L)).coerceIn(0, 3).toInt()).coerceAtLeast(0)
-    }
+    private fun penalty(name: String) = penaltyOf(getSharedPreferences("s", MODE_PRIVATE), name, net)
 
     private fun setPenalty(name: String, value: Int) =
         getSharedPreferences("s", MODE_PRIVATE).edit().putInt("pen_$name@$net", value.coerceIn(0, 3))
             .putLong("penAt_$name@$net", System.currentTimeMillis()).apply()
+
+    /** سابقه‌ی پایداری هر روش روی هر اینترنت؛ در رتبه‌بندی تست بعدی هم دیده می‌شود */
+    private fun history(name: String, good: Boolean): Int {
+        val prefs = getSharedPreferences("s", MODE_PRIVATE)
+        val value = Rank.remember(prefs.getString("hist_$name@$net", "")!!, good)
+        prefs.edit().putString("hist_$name@$net", value).apply()
+        return Rank.fails(value)
+    }
 
     /** برنامه از VPN بیرون است، پس این درخواست‌ها مستقیم از خط می‌روند. */
     private fun lineUp(): Boolean = netKey() != null && listOf("https://www.irna.ir/", "https://www.shaparak.ir/",
@@ -295,49 +353,72 @@ class AetherService : VpnService() {
         }
     }
 
-    /** هر روش را با اسکن تازه‌ی سرور وصل می‌کند و تأخیر و سرعت را می‌سنجد. */
-    private fun testModes(id: Int, modes: List<Pair<String, String>>, ai: Boolean) {
-        net = key(netKey() ?: "", ai)
+    private fun testTimeout(args: String) = when {
+        "--http2" in args -> 170_000L      // اسکن روی دیتا گاهی نزدیک دو دقیقه طول می‌کشد
+        "--psiphon" in args || "--handshake-via" in args -> 120_000L
+        else -> 90_000L
+    }
+
+    /** منتظر جواب از تونل؛ زمان پاسخ یا -1 */
+    private fun await(id: Int, limit: Long): Long {
+        val deadline = System.currentTimeMillis() + limit
+        while (id == session && !kick && !skipNext && core?.isAlive == true && System.currentTimeMillis() < deadline) {
+            Thread.sleep(2000)
+            val from = System.currentTimeMillis()
+            if (probe()) return System.currentTimeMillis() - from
+        }
+        return -1
+    }
+
+    /** هر روش را با اسکن تازه‌ی سرور وصل می‌کند و تأخیر، سرعت و پایداری را می‌سنجد. */
+    private fun testModes(id: Int, ai: Boolean) {
+        // روش‌های هر دو دکمه یک‌جا؛ اول دکمه‌ای که الان انتخاب است. برای هر اینترنت یک تست کافی است
+        val modes = if (ai) AI_MODES + MODES else MODES + AI_MODES
+        val line = netKey() ?: ""
+        val aiNames = AI_MODES.map { it.first }.toSet()
         kick = false
-        val results = mutableListOf<Triple<String, Long, Long>>()   // نام، سرعت، تأخیر
+        skipNext = false
+        val results = mutableListOf<Rank.Trial>()
         val refused = mutableSetOf<String>()
+        val table = mutableListOf<String>()
+        var h3Blocked = false
         for ((n, mode) in modes.withIndex()) {
             if (id != session) return
             if (kick) break
             val (name, args) = mode
+            val forAi = name in aiNames
+            net = netFor(line, forAi)
+            current = name
             show(id, "تست ${n + 1} از ${modes.size}: $name")
             log("--- تست $name ---")
+            val started = System.currentTimeMillis()
+            var trial: Rank.Trial? = null
+            val h3 = "--http2" !in args && "--wg" !in args.split(" ")
+            val limit = if (h3 && h3Blocked) 45_000L else testTimeout(args)
             try {
                 port = portFor(args)
-                startCore(id, args, quick = false)
-                val deadline = System.currentTimeMillis() + maxOf(90_000L, timeoutFor(args))
-                var ms = -1L
-                var registeredNow = false
-                while (id == session && ms < 0 && core?.isAlive == true && System.currentTimeMillis() < deadline) {
-                    Thread.sleep(2000)
-                    val from = System.currentTimeMillis()
-                    if (probe()) ms = System.currentTimeMillis() - from
+                startCore(id, args, quick = false, goalAi = forAi)
+                var ms = await(id, limit)
+                if (ms < 0 && id == session && !kick && !skipNext && !(h3 && h3Blocked) && lineUp() && registerViaPsiphon(id, args)) {
+                    startCore(id, args, quick = false, goalAi = forAi)      // هویت ساخته شد؛ همین روش دوباره
+                    ms = await(id, limit)
                 }
                 if (ms >= 0 && id == session) {
+                    remember(name, args)
                     val kb = speed()
-                    results += Triple(name, kb, ms)
-                    if (ai && !aiOpen()) { refused += name; log("$name: سرویس‌های هوش مصنوعی این خروجی را نپذیرفتند") }
-                    log("نتیجه $name: ${kbText(kb)}، $ms ms")
-                } else if (id == session && !kick && lineUp() && registerViaPsiphon(id, args)) {
-                    registeredNow = true      // هویت ساخته شد؛ همین روش دوباره تست شود
-                } else log("$name وصل نشد")
-                if (registeredNow && id == session) {
-                    startCore(id, args, quick = false)
-                    val again = System.currentTimeMillis() + timeoutFor(args)
-                    while (id == session && ms < 0 && core?.isAlive == true && System.currentTimeMillis() < again) {
-                        Thread.sleep(2000)
-                        val from = System.currentTimeMillis()
-                        if (probe()) ms = System.currentTimeMillis() - from
-                    }
-                    if (ms >= 0) {
-                        results += Triple(name, speed(), ms)
-                        if (ai && !aiOpen()) refused += name
-                    } else log("$name وصل نشد")
+                    // حدود ۲۰ ثانیه زیر نظر: پایداری، و تأخیر واقعی بعد از گرم شدن تونل
+                    show(id, "تست ${n + 1} از ${modes.size}: $name (بررسی پایداری)")
+                    val (failedProbes, warm) = soak(id)
+                    val history = history(name, failedProbes == 0 && drops.get() == 0)
+                    trial = Rank.Trial(name, kb, if (warm > 0) warm else ms, maxOf(drops.get(), failedProbes), history)
+                    mark(name, "ok|$kb")
+                    results += trial
+                    if (forAi && !aiOpen()) { refused += name; mark(name, "refused"); log("$name: سرویس‌های هوش مصنوعی این خروجی را نپذیرفتند") }
+                    log("نتیجه $name: ${kbText(kb)}، ${trial.ms} ms" + if (trial.drops > 0) "، ${trial.drops} بار قطع" else "")
+                } else if (!skipNext) {
+                    log("$name وصل نشد")
+                    if (id == session && !kick) { mark(name, "no"); history(name, false) }
+                    if (h3 && noGateway.get() > 0) h3Blocked = true
                 }
             } catch (e: InterruptedException) {
                 throw e
@@ -346,29 +427,75 @@ class AetherService : VpnService() {
             } finally {
                 stopCore(id)
             }
+            val seconds = (System.currentTimeMillis() - started) / 1000
+            val t = trial
+            table += "$name: " + when {
+                t != null -> "وصل | ${kbText(t.kb)} | ${t.ms} ms | قطعی ${t.drops}" + if (name in refused) " | هوش مصنوعی رد کرد" else ""
+                skipNext -> "رد شد (دکمه‌ی روش بعدی)"
+                else -> "وصل نشد"
+            } + " | $seconds ثانیه"
+            if (skipNext) { log("از $name گذشتیم"); skipNext = false }
         }
         if (id != session) return
-        if (kick) { log("اینترنت یا هدف عوض شد؛ تست ناتمام ماند و ذخیره نشد"); return }
-        if (results.isEmpty()) { log("هیچ روشی در تست وصل نشد"); return }
+        skipNext = false      // فشار دیرهنگام روی «روش بعدی» برنده را رد نکند
+        val prefs = getSharedPreferences("s", MODE_PRIVATE)
+        val heading = "آخرین تست (" + SimpleDateFormat("MM-dd HH:mm", Locale.US).format(Date()) + "، " + Phone.internet(this) + "):"
+        fun keep(last: String?) = (listOf(heading) + table + listOfNotNull(last)).joinToString("\n").let {
+            prefs.edit().putString("lastTest", it).putString("lastTest@" + netFor(line, false), it)
+                .putString("lastTest@" + netFor(line, true), it).apply()
+        }
+        if (kick) { keep("تست ناتمام ماند"); log("اینترنت یا هدف عوض شد؛ تست ناتمام ماند و ذخیره نشد"); return }
+        if (results.isEmpty()) { keep(null); log("هیچ روشی در تست وصل نشد"); return }
         // نتیجه‌ی تست تازه، جریمه‌های قدیمی را کنار می‌زند
-        val passed = results.map { it.first }.toSet()
-        modes.forEach { setPenalty(it.first, if (it.first in passed) 0 else 1) }
-        // سرعت و تأخیر با هم: خروجی کند در پاسخ، برای وب‌گردی و هوش مصنوعی خوب نیست
-        // سرعتِ نامشخص میانه‌ی سرعت‌های معلوم حساب می‌شود، نه صفر
-        val known = results.map { it.second }.filter { it >= 0 }.sorted()
-        val middle = if (known.isEmpty()) 0L else known[known.size / 2]
-        val best = results.sortedByDescending { ((if (it.second < 0) middle else it.second) + 1) / (1 + it.third / 2000.0) }.sortedBy { it.first in refused }
-        log("ترتیب: " + best.joinToString("، ") { "${it.first} (${kbText(it.second)})" })
-        getSharedPreferences("s", MODE_PRIVATE).edit().putString((if (ai) "rankAi" else "rank") + "@$net", best.joinToString("|") { it.first })
-            .putString("last@$net", best[0].first).putString("fixed", "").apply()
+        val passed = results.map { it.name }.toSet()
+        val summary = mutableListOf<String>()
+        for (goal in listOf(ai, !ai)) {
+            val list = if (goal) AI_MODES else MODES
+            net = netFor(line, goal)
+            val names = list.map { it.first }.toSet()
+            list.forEach { m -> setPenalty(m.first, if (m.first in passed && results.none { it.name == m.first && it.drops > 0 }) 0 else 1) }
+            val best = Rank.sort(results.filter { it.name in names }, refused) { if (goal) tier(it) else 0 }
+            val usable = best.filter { it.name !in refused }
+            prefs.edit().putString((if (goal) "rankAi" else "rank") + "@$net", usable.joinToString("|") { it.name }).apply()
+            if (best.isEmpty()) continue
+            summary += (if (goal) "هوش مصنوعی: " else "یوتیوب و شبکه‌ها: ") +
+                best.joinToString("، ") { "${it.name} (${kbText(it.kb)})" }
+            usable.firstOrNull()?.let { prefs.edit().putString("last@$net", it.name).apply() }
+        }
+        net = netFor(line, ai)
+        keep(summary.joinToString("\n"))
+        summary.forEach { log("ترتیب — $it") }
+        prefs.edit().remove(fixedKey(netFor(line, false))).remove(fixedKey(netFor(line, true))).apply()
+    }
+
+    /** چند بررسی پشت سر هم؛ (تعداد ناموفق، میانه‌ی زمان پاسخ) */
+    private fun soak(id: Int): Pair<Int, Long> {
+        var failures = 0
+        val times = mutableListOf<Long>()
+        for (n in 1..5) {
+            if (id != session || kick || skipNext) break
+            Thread.sleep(3000)
+            val from = System.currentTimeMillis()
+            if (probe(6000)) times += System.currentTimeMillis() - from else failures++
+        }
+        times.sort()
+        return failures to if (times.isEmpty()) -1L else times[times.size / 2]
     }
 
     /** سرعت دانلود از داخل تونل، حداکثر ۲ مگابایت یا ۸ ثانیه (KB/s). اگر هیچ سرور تستی داده ندهد -1 یعنی «نامشخص». */
-    private fun speed(): Long = sequenceOf(
-        "https://speed.cloudflare.com/__down?bytes=2000000",
-        "https://cachefly.cachefly.net/10mb.test",
-        "https://proof.ovh.net/files/10Mb.dat"
-    ).map { speedFrom(it) }.firstOrNull { it >= 0 } ?: -1L
+    private fun speed(): Long {
+        val urls = listOf(
+            "https://speed.cloudflare.com/__down?bytes=2000000",
+            "https://cdn.jsdelivr.net/npm/typescript@5.4.5/lib/typescript.js",
+            "https://cachefly.cachefly.net/10mb.test",
+            "https://proof.ovh.net/files/10Mb.dat")
+        for (url in urls.sortedBy { it != fastUrl }) {
+            if (skipNext || kick) break
+            val kb = speedFrom(url)
+            if (kb >= 0) { fastUrl = url; return kb }
+        }
+        return -1
+    }
 
     private fun kbText(kb: Long) = if (kb < 0) "سرعت اندازه‌گیری نشد" else "$kb KB/s"
 
@@ -378,7 +505,8 @@ class AetherService : VpnService() {
         val host = URL(url).host
         runCatching {
             val c = URL(url).openConnection(Proxy(Proxy.Type.SOCKS, InetSocketAddress("127.0.0.1", port))) as HttpsURLConnection
-            c.connectTimeout = 10000; c.readTimeout = 10000
+            c.connectTimeout = 8000; c.readTimeout = 8000
+            c.setRequestProperty("Accept-Encoding", "identity")     // حجم واقعی روی خط
             try {
                 if (c.responseCode != 200) { log("تست سرعت: پاسخ ${c.responseCode} از $host"); return -1 }
                 c.inputStream.use { input ->
@@ -397,9 +525,10 @@ class AetherService : VpnService() {
         return got * 1000 / 1024 / maxOf(System.currentTimeMillis() - from, 50L)
     }
 
-    private fun loop(id: Int, fixed: List<Pair<String, String>>, ai: Boolean) {
+    private fun loop(id: Int, ai: Boolean) {
         val prefs = getSharedPreferences("s", MODE_PRIVATE)
-        var modes = fixed
+        var modes = emptyList<Pair<String, String>>()
+        var fixed = modes
         var i = 0
         var known = ""      // روشی که قبلاً روی همین اینترنت وصل شده
         var hurry = false   // آن روش اول فقط فرصت کوتاه دارد
@@ -411,34 +540,38 @@ class AetherService : VpnService() {
         var lost = 0        // «خط قطع است» پشت سر هم
         var fresh = false   // تلاش بعدی با اسکن تازه‌ی سرور
         var ai = ai
-        var fixed = fixed
         var lastUpdateCheck = 0L
         if (Os.sysconf(OsConstants._SC_PAGESIZE) > 4096) log("هشدار: صفحه‌ی ۱۶ کیلوبایتی؛ Psiphon و تور شاید اجرا نشوند")
         while (id == session) {
             // هدف یا روش دستی وسط اتصال عوض شده؟
             val aiNow = prefs.getBoolean("ai", false)
-            val fixedNow = allModes(aiNow).filter { it.first == prefs.getString("fixed", "") }
-            if (aiNow != ai || fixedNow != fixed && chosen != null && kick) {
-                ai = aiNow; fixed = fixedNow; chosen = null; skipNext = false
-                log(if (ai) "هدف: خارج (هوش مصنوعی)" else "هدف: وب و یوتیوب")
+            if (aiNow != ai) {
+                ai = aiNow; chosen = null; skipNext = false
+                log(if (ai) "هدف: هوش مصنوعی" else "هدف: یوتیوب و شبکه‌ها")
             }
             val now = netKey() ?: chosen ?: ""
-            if (now != chosen) {   // اولین بار، یا اینترنت عوض شده
-                if (chosen != null) log("اینترنت عوض شد؛ حافظه‌ی همین شبکه به کار می‌رود")
-                chosen = now; net = key(now, ai)
-                modes = fixed.ifEmpty { ordered(ai) }
+            val picked = prefs.getString(fixedKey(netFor(now, ai)), "")
+            val fixedNow = allModes(ai).filter { it.first == picked }
+            if (now != chosen || fixedNow != fixed) {   // اولین بار، اینترنت یا انتخاب دستی عوض شده
+                if (chosen != null && chosen != now) log("اینترنت عوض شد؛ حافظه‌ی همین شبکه به کار می‌رود")
+                chosen = now; net = netFor(now, ai); fixed = fixedNow; skipNext = false
+                val auto = ordered(ai)
+                modes = fixed.ifEmpty { auto }
                 known = saved("last")
-                i = modes.indexOfFirst { it.first == known && penalty(it.first) == 0 }.coerceAtLeast(0)
+                i = 0      // ترتیب همان است که در فهرست صفحه شماره خورده
                 retries = 0; short = 0; failed = 0; dropped = ""
                 hurry = true
             }
             val (name, args) = modes[i % modes.size]
+            // تنها روشی که روی این اینترنت کار کرده: قطع شد هم سراغ روش‌هایی که وصل نمی‌شوند نرو
+            val only = testedNames(prefs, net, ai) == listOf(name)
             try {
                 kick = false
                 port = portFor(args)
                 val heavy = short >= 2 || failed >= modes.size
                 show(id, "در حال اتصال: $name")
                 log("روش: $name" + if (heavy) " (مبهم‌سازی سنگین‌تر)" else "")
+                if (!fresh) recall(name, args)
                 startCore(id, args, quick = !fresh, heavy = heavy)
                 fresh = false
                 val quickTry = hurry && fixed.isEmpty() && name == known && timeoutFor(args) == 90_000L
@@ -452,9 +585,16 @@ class AetherService : VpnService() {
                 val aiRefused = ok && id == session && ai && !aiOpen()
                 // تا وقتی روش امتحان‌نشده مانده، خروجی ردشده را نگه ندار
                 val skip = aiRefused && fixed.isEmpty() && failed < modes.size
+                if (aiRefused) mark(name, "refused")
+                if (ok && id == session) {
+                    remember(name, args)
+                    // اگر قبلاً سبز بوده، سرعت اندازه‌گیری‌شده‌اش بماند
+                    if (!aiRefused && !prefs.getString(markKey(name, net), "")!!.startsWith("ok")) mark(name, "ok|-1")
+                }
                 if (ok && !skip && id == session) {
                     // زاپاسِ کند «آخرین روش موفق» نمی‌شود؛ دفعه‌ی بعد دوباره WARP اول است
-                    if (FALLBACKS.none { it.first == name }) prefs.edit().putString("last@$net", name).apply()
+                    // انتخاب دستی، حافظه‌ی «خودکار» را تغییر نمی‌دهد
+                    if (fixed.isEmpty() && FALLBACKS.none { it.first == name }) prefs.edit().putString("last@$net", name).apply()
                     // UDP (تماس و QUIC) فقط روی WARP؛ و اگر این اینترنت با آن ناپایدار بود، یک روز بسته می‌ماند
                     val udp = carriesUdp(args) && System.currentTimeMillis() - prefs.getLong("noUdp@$net", 0) > 24 * 3600_000L
                     startTun(id, udp)
@@ -479,7 +619,7 @@ class AetherService : VpnService() {
                         // تست از تونل رد نمی‌شود؛ پس زنده بودن خود تونل جدا بررسی می‌شود
                         if (!TProxyService.TProxyIsRunning()) { log("تونل متوقف شد"); break }
                         ticks++
-                        if (fixed.isEmpty() && deaths.count { it > System.currentTimeMillis() - 120_000 } >= 2) {
+                        if (fixed.isEmpty() && !only && deaths.count { it > System.currentTimeMillis() - 120_000 } >= 2) {
                             unstable = true
                             break
                         }
@@ -513,10 +653,10 @@ class AetherService : VpnService() {
                     log(if (kick) "اتصال دوباره" else "قطع شد بعد از $minutes دقیقه (خطای تست: $fails، هسته: ${core?.isAlive})")
                     if (!kick && id == session) {
                         if (!lineUp()) lineLost = true
-                        else if (minutes < 5) { short++; setPenalty(name, penalty(name) + 1) }
+                        else if (minutes < 5) { short++; if (fixed.isEmpty()) { setPenalty(name, penalty(name) + 1); history(name, false) } }
                         else short = 0
                     }
-                    if (minutes >= 15) setPenalty(name, 0)
+                    if (minutes >= 15) { setPenalty(name, 0); history(name, true) }
                     if (udp && !kick && !lineLost && id == session && (unstable || minutes < 5)) {
                         prefs.edit().putLong("noUdp@$net", System.currentTimeMillis()).apply()
                         log("برای پایداری، UDP روی این اینترنت تا یک روز بسته می‌شود")
@@ -525,10 +665,10 @@ class AetherService : VpnService() {
                     if (!kick && !lineLost && id == session) {
                         val again = minutes < 5 && dropped == name
                         dropped = if (minutes < 5) name else ""
-                        if (fixed.isEmpty() && (unstable || again)) {
+                        if (fixed.isEmpty() && !only && (unstable || again)) {
                             log("$name ناپایدار است" + (if (unstable) " (تونل دو بار مرد)" else " (دو قطعی زود)") + "؛ روش بعدی")
                             // قطعی زیر ۵ دقیقه بالاتر جریمه شده است
-                            if (minutes >= 5) setPenalty(name, penalty(name) + 1)
+                            if (minutes >= 5) { setPenalty(name, penalty(name) + 1); history(name, false) }
                             retries = 0; dropped = ""
                         }
                     }
@@ -541,7 +681,7 @@ class AetherService : VpnService() {
                         if (registerViaPsiphon(id, args)) continue   // همان روش، با هویت تازه
                         if (id != session) break
                         // تلاش کوتاه جریمه ندارد؛ در دور بعد با مهلت کامل امتحان می‌شود
-                        if (!quickTry && !kick) { failed++; setPenalty(name, penalty(name) + 1) }
+                        if (!quickTry && !kick) { failed++; if (fixed.isEmpty()) setPenalty(name, penalty(name) + 1) }
                     }
                     else lineLost = true
                 }
@@ -551,7 +691,7 @@ class AetherService : VpnService() {
                 if (skipNext) {
                     skipNext = false
                     log(if (fixed.isEmpty()) "رفتن به روش بعدی" else "روش دستی است؛ با سرور تازه")
-                    setPenalty(name, penalty(name) + 1)
+                    if (fixed.isEmpty()) setPenalty(name, penalty(name) + 1)
                     i++; retries = 0; lost = 0; fresh = true
                     continue
                 }
@@ -608,10 +748,10 @@ class AetherService : VpnService() {
             thread { runCatching { p.inputStream.bufferedReader().forEachLine { log(it) } } }
         }
         val deadline = System.currentTimeMillis() + 180_000
-        while (id == session && !kick && core?.isAlive == true && System.currentTimeMillis() < deadline) Thread.sleep(2000)
+        while (id == session && !kick && !skipNext && core?.isAlive == true && System.currentTimeMillis() < deadline) Thread.sleep(2000)
         stopCore(id)
         val made = needed.all { it.exists() }
-        if (kick && !made) registered -= kind      // با عوض شدن شبکه نیمه‌کاره ماند
+        if ((kick || skipNext) && !made) registered -= kind      // با عوض شدن شبکه نیمه‌کاره ماند
         log(if (made) "هویت ساخته شد" else "ثبت از داخل Psiphon هم موفق نشد")
         return made
     }
@@ -628,13 +768,13 @@ class AetherService : VpnService() {
 
     private fun carriesUdp(args: String) = "--psiphon-only" !in args && "--tor-only" !in args && "--psiphon " !in args
 
-    /** حافظه‌ی روش‌ها برای هر اینترنت و هر هدف جداست. */
-    private fun key(network: String, ai: Boolean) = if (ai) "$network#ai" else network
+    private fun mark(name: String, value: String) =
+        getSharedPreferences("s", MODE_PRIVATE).edit().putString(markKey(name, net), value).apply()
 
     private fun timeoutFor(args: String) = when {
         "--tor-only" in args -> 330_000L
         "--psiphon" in args || "--handshake-via" in args -> 150_000L
-        "--http2" in args -> 150_000L      // اسکن HTTP/2 گاهی بیش از ۹۰ ثانیه طول می‌کشد
+        "--http2" in args -> 170_000L      // اسکن HTTP/2 گاهی بیش از ۹۰ ثانیه طول می‌کشد
         else -> 90_000L
     }
 
@@ -644,7 +784,7 @@ class AetherService : VpnService() {
     }
 
     @Synchronized
-    private fun startCore(id: Int, args: String, quick: Boolean = true, heavy: Boolean = false) {
+    private fun startCore(id: Int, args: String, quick: Boolean = true, heavy: Boolean = false, goalAi: Boolean? = null) {
         if (id != session) return
         val lib = applicationInfo.nativeLibraryDir
         val prefs = getSharedPreferences("s", MODE_PRIVATE)
@@ -663,7 +803,7 @@ class AetherService : VpnService() {
                 if ("--http2" in args || identities(args).any { !it.exists() } && regTries++ % 2 == 1) cmd += "--fragment"
                 if ("--psiphon " in args) cmd += listOf("--psiphon-bind", "127.0.0.1:1821")
                 // خروجی خارج فقط برای هوش مصنوعی لازم است؛ برای وب، خروجی WARP معمولاً ایران است و رد کردنش یعنی وصل نشدن
-                else if (prefs.getBoolean("ai", false)) cmd += listOf("--exit-loc", "!IR")
+                else if (goalAi ?: prefs.getBoolean("ai", false)) cmd += listOf("--exit-loc", "!IR")
                 if ("--psiphon " in args || "--handshake-via" in args) cmd += listOf("--psiphon-bin", "$lib/libpsiphon.so")
                 if (heavy) cmd += listOf("--noize", if ("--wg" in args) "aggressive" else "gfw")
             }
@@ -675,11 +815,15 @@ class AetherService : VpnService() {
         p.outputStream.close()
         core = p
         deaths.clear()
+        drops.set(0)
+        noGateway.set(0)
         thread {
             runCatching {
                 p.inputStream.bufferedReader().forEachLine {
                     log(it)
                     if (core === p && rebuilt.containsMatchIn(it)) deaths.add(System.currentTimeMillis())
+                    if (core === p && torn.containsMatchIn(it)) drops.incrementAndGet()
+                    if (core === p && "no usable MASQUE gateway" in it) noGateway.incrementAndGet()
                 }
             }
         }

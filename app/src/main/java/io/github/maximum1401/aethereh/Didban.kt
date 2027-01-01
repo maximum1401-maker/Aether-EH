@@ -23,6 +23,9 @@ class Didban(private val outbox: File, private val base: String = SERVER) {
         private const val KEPT = 2 * PARTS   // حداکثر پیام منتظر از هر نوع
         private var order = 0           // ترتیب پیام‌هایی که در یک هزارم ثانیه ساخته می‌شوند
         private val lock = Any()        // صفحه‌ی برنامه و سرویس یک صندوق دارند
+        // نشانی‌های Cloudflare، برای وقتی که DNS اپراتور نشانی دروغ می‌دهد
+        private val EDGES = listOf("188.114.96.3", "188.114.97.3", "104.21.48.1", "172.67.128.1")
+        @Volatile private var good: String? = null      // آخرین نشانی مستقیمی که جواب داد
 
         // شناسه‌ی دستگاه، نشانی‌های IPv4/IPv6 و رشته‌های بلند در گزارش نماند
         private val rules = listOf(
@@ -35,7 +38,7 @@ class Didban(private val outbox: File, private val base: String = SERVER) {
 
         /** همه‌ی خط‌های گزارش، در بخش‌هایی که سرور می‌پذیرد. اگر از سقف بگذرد تازه‌ترین‌ها می‌مانند. */
         fun reports(header: String, lines: List<String>): List<String> {
-            val head = redact(header).take(3000)
+            val head = redact(header).take(6000)
             val room = REPORT_MAX - head.length - 40
             val parts = ArrayDeque<String>()
             val part = ArrayDeque<String>()
@@ -58,21 +61,46 @@ class Didban(private val outbox: File, private val base: String = SERVER) {
     @Volatile var lastCode = 0
         private set
 
+    /** علت نرسیدن در آخرین تلاش مستقیم؛ در گزارش می‌آید تا معلوم شود فیلتر از چه نوعی است */
+    @Volatile var trail = ""
+        private set
+
     private fun request(port: Int?, path: String, body: String?): Pair<Int, String> {
         if (port != null) return send(Proxy(Proxy.Type.SOCKS, InetSocketAddress("127.0.0.1", port)), path, body)
-        // مستقیم: اول با سلامِ TLS تکه‌تکه (برای عبور از فیلتر نام سرور)، اگر نشد ساده
+        // مستقیم: سلامِ TLS تکه‌تکه (برای عبور از فیلتر نام سرور)، با DNS خط و بعد نشانی‌های ثابت؛ آخر هم ساده
         val url = URL(base)
+        val failed = mutableListOf<String>()
         if (url.protocol == "https") {
-            runCatching {
-                Fragmenter(url.host, if (url.port > 0) url.port else 443).use { send(it.proxy, path, body) }
-            }.onSuccess { return it }
+            val pins = listOf<String?>(null) + if (url.host.endsWith(".workers.dev")) EDGES else emptyList()
+            for (pin in pins.sortedBy { it != good }) {
+                try {
+                    val answer = Fragmenter(url.host, pin).use { f ->
+                        try { send(f.proxy, path, body) } catch (e: Exception) { throw f.error ?: e }
+                    }
+                    good = pin; trail = ""
+                    return answer
+                } catch (e: Exception) {
+                    failed += (pin ?: "DNS") + ": " + (if (e is Filtered) e.message else e.javaClass.simpleName)
+                }
+            }
         }
-        return send(Proxy.NO_PROXY, path, body)
+        try {
+            return send(Proxy.NO_PROXY, path, body).also { trail = "" }
+        } catch (e: Exception) {
+            trail = (failed + ("ساده: " + e.javaClass.simpleName)).joinToString("، ")
+            throw e
+        }
     }
+
+    /** شماره و نام شبکه‌ای که سرور ما را از آن می‌بیند؛ همیشه مستقیم */
+    fun isp(): Pair<Int, String>? = runCatching {
+        val (code, text) = request(null, "/isp", null)
+        if (code != 200) null else JSONObject(text).let { it.getInt("asn") to it.optString("org") }
+    }.getOrNull()
 
     private fun send(proxy: Proxy, path: String, body: String?): Pair<Int, String> {
         val c = URL(base + path).openConnection(proxy) as HttpURLConnection
-        c.connectTimeout = 10000; c.readTimeout = 15000
+        c.connectTimeout = 7000; c.readTimeout = 12000
         // اتصال باز نگه داشته نشود؛ مسیرِ درخواست بعدی ممکن است فرق کند
         c.setRequestProperty("Connection", "close")
         try {
@@ -130,44 +158,63 @@ class Didban(private val outbox: File, private val base: String = SERVER) {
     }.getOrNull()
 }
 
+/** DNS اپراتور نشانی داخلی (ساختگی) برگردانده است */
+class Filtered(message: String) : java.io.IOException(message)
+
 /**
- * واسطه‌ی کوچک روی خود گوشی برای یک اتصال: اولین بسته‌ی TLS (که نام سرور در آن است)
- * را به چند رکورد کوچک تقسیم می‌کند. محتوا همچنان رمز شده و گواهی سرور بررسی می‌شود.
+ * واسطه‌ی کوچک روی خود گوشی: اولین بسته‌ی TLS (که نام سرور در آن است) را به چند رکورد
+ * کوچک تقسیم می‌کند. محتوا همچنان رمز شده و گواهی سرور بررسی می‌شود.
+ * اگر pin داده شود، برای pinHost به همان نشانی وصل می‌شود و از DNS نمی‌پرسد.
  */
-class Fragmenter(private val host: String, private val port: Int) : AutoCloseable {
-    private val server = ServerSocket(0, 1, InetSocketAddress("127.0.0.1", 0).address)
+class Fragmenter(private val pinHost: String = "", private val pin: String? = null) : AutoCloseable {
+    private val server = ServerSocket(0, 8, InetSocketAddress("127.0.0.1", 0).address)
     private val sockets = mutableListOf<Socket>()
     val proxy = Proxy(Proxy.Type.HTTP, InetSocketAddress("127.0.0.1", server.localPort))
+    /** علت وصل نشدن به سرور اصلی */
+    @Volatile var error: Exception? = null
+        private set
 
     init {
-        server.soTimeout = 15000
-        daemon { serve() }
+        daemon {
+            while (!server.isClosed) {
+                val near = server.accept()
+                synchronized(sockets) { sockets.add(near) }
+                daemon { serve(near) }
+            }
+        }
     }
 
     private fun daemon(work: () -> Unit) {
-        val t = Thread { runCatching(work); }
+        val t = Thread { runCatching(work) }
         t.isDaemon = true
         t.start()
     }
 
-    private fun serve() {
-        val near = server.accept().also { synchronized(sockets) { sockets.add(it) } }
+    private fun serve(near: Socket) {
         val input = near.getInputStream()
         // سرآیند CONNECT تا خط خالی
-        var tail = 0
-        var read = 0
-        while (tail != 0x0d0a0d0a && read < 8192) {
+        val request = StringBuilder()
+        while (!request.endsWith("\r\n\r\n") && request.length < 8192) {
             val b = input.read()
             if (b < 0) return
-            tail = (tail shl 8) or b
-            read++
+            request.append(b.toChar())
         }
+        val target = request.split(" ").getOrNull(1) ?: return
+        val host = target.substringBeforeLast(':')
+        val port = target.substringAfterLast(':').toInt()
         val far = Socket()
         synchronized(sockets) { sockets.add(far) }
         try {
             far.tcpNoDelay = true
-            far.connect(InetSocketAddress(host, port), 10000)
-            far.soTimeout = 20000
+            try {
+                val address = if (pin != null && host == pinHost) java.net.InetAddress.getByName(pin)
+                else java.net.InetAddress.getByName(host).also {
+                    val b = it.address
+                    if (b.size == 4 && b[0].toInt() == 10) throw Filtered("نشانی ساختگی " + it.hostAddress)
+                }
+                far.connect(InetSocketAddress(address, port), 6000)
+            } catch (e: Exception) { error = e; throw e }
+            far.soTimeout = 30000
             near.getOutputStream().write("HTTP/1.1 200 Connection established\r\n\r\n".toByteArray())
             val output = far.getOutputStream()
             val head = ByteArray(5)

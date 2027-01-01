@@ -7,8 +7,8 @@
   <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE"/>
   <uses-permission android:name="android.permission.WAKE_LOCK"/>
   <queries><intent><action android:name="android.intent.action.MAIN"/><category android:name="android.intent.category.LAUNCHER"/></intent></queries>
-  <application android:label="Aether-EH" android:allowBackup="false" android:extractNativeLibs="true"
-      android:theme="@android:style/Theme.DeviceDefault.NoActionBar">
+  <application android:label="Aether-EH" android:icon="@mipmap/ic_launcher" android:roundIcon="@mipmap/ic_launcher" android:allowBackup="false" android:extractNativeLibs="true"
+      android:theme="@android:style/Theme.DeviceDefault.Light.NoActionBar">
     <activity android:name=".MainActivity" android:launchMode="singleTop" android:exported="true">
       <intent-filter><action android:name="android.intent.action.MAIN"/><category android:name="android.intent.category.LAUNCHER"/></intent-filter>
     </activity>
